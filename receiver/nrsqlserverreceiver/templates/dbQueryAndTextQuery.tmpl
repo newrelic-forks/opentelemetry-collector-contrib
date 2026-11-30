@@ -56,8 +56,8 @@ SELECT qs.*,
 				   ELSE stats.statement_end_offset END - stats.statement_start_offset) / 2) + 1) AS query_text,
 	ISNULL(DB_NAME(st.dbid), '') AS database_name,
 	-- A statement after offset 0 returns its own text, the head of the batch where the comment tags are, and the
-	-- characters right before it. Its offsets are relative to that text. A statement at offset 0 keeps the whole batch text, because its
-	-- normalized hash covers the whole batch.
+	-- characters right before it. Its offsets are relative to that text. A statement at offset 0 keeps the whole
+	-- batch text, because its normalized hash covers the whole batch.
 	CASE
 		WHEN @collectFullText = 0 THEN N''
 		WHEN stats.statement_start_offset > 0
@@ -65,7 +65,7 @@ SELECT qs.*,
 				((CASE stats.statement_end_offset WHEN -1 THEN DATALENGTH(st.text) ELSE stats.statement_end_offset END - stats.statement_start_offset) / 2) + 1)
 		ELSE st.text
 	END AS full_query_text,
-	CASE WHEN @collectFullText = 1 AND stats.statement_start_offset > 0 THEN ISNULL(SUBSTRING(st.text, 1, @headChars), N'') ELSE N'' END AS full_query_text_head,
+	CASE WHEN @collectFullText = 1 AND stats.statement_start_offset > 0 THEN ISNULL(SUBSTRING(st.text, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'') ELSE N'' END AS full_query_text_head,
 	-- The characters right before the statement. They show whether a block comment directly precedes it. A start
 	-- before position 1 returns only the characters up to the statement.
 	CASE WHEN @collectFullText = 1 AND stats.statement_start_offset > 0 THEN ISNULL(SUBSTRING(st.text, (stats.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix,
@@ -87,6 +87,10 @@ FROM qstats AS qs
 		-- which repeats once per statement row when a batch holds many statements.
 		OUTER APPLY sys.dm_exec_text_query_plan(qs.query_plan_handle, stats.statement_start_offset, stats.statement_end_offset) AS qp
 		CROSS APPLY sys.dm_exec_sql_text(qs.query_plan_handle) AS st
+		-- A prepared statement starts with its parameter declarations, (@P0 int,@P1 int), before the comments that hold
+		-- the tags. dl.d is where that list ends: the first ) not followed by , or ). The head starts after the list
+		-- when the list is longer than the head.
+		CROSS APPLY (SELECT CASE WHEN @collectFullText = 1 AND stats.statement_start_offset > 0 AND LEFT(st.text, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', st.text) ELSE 0 END AS d) AS dl
 		LEFT JOIN proc_stats AS pst
 			ON qs.object_id = pst.object_id
 			AND st.dbid = pst.database_id

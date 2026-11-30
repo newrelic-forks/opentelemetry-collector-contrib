@@ -260,7 +260,8 @@ func TestQueryTemplatesStatementTextArithmetic(t *testing.T) {
 			"WHEN stats.statement_start_offset > 0",
 			"THEN SUBSTRING(st.text, (stats.statement_start_offset / 2) + 1,",
 			"ELSE st.text",
-			"ISNULL(SUBSTRING(st.text, 1, @headChars), N'')",
+			"ISNULL(SUBSTRING(st.text, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'')",
+			"LEFT(st.text, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', st.text) ELSE 0 END AS d) AS dl",
 			"ISNULL(SUBSTRING(st.text, (stats.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix",
 			"0 AS statement_start_offset",
 			"- stats.statement_start_offset AS statement_end_offset",
@@ -269,7 +270,8 @@ func TestQueryTemplatesStatementTextArithmetic(t *testing.T) {
 			"CASE WHEN o.TEXT IS NOT NULL AND r.statement_start_offset > 0 THEN 1 ELSE 0 END AS cut",
 			"THEN SUBSTRING(o.TEXT, (r.statement_start_offset / 2) + 1,",
 			"ELSE COALESCE(o.TEXT, ib.event_info, '')",
-			"ISNULL(SUBSTRING(o.TEXT, 1, @headChars), N'')",
+			"ISNULL(SUBSTRING(o.TEXT, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'')",
+			"LEFT(o.TEXT, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', o.TEXT) ELSE 0 END AS d) AS dl",
 			"ISNULL(SUBSTRING(o.TEXT, (r.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix",
 			"CASE WHEN w.cut = 1 THEN 0 ELSE r.statement_start_offset END AS statement_start_offset",
 			"- CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END AS statement_end_offset",
@@ -478,8 +480,51 @@ func TestREADMEDocumentsTheHeadAndPrefixSizes(t *testing.T) {
 	readme, err := os.ReadFile("README.md")
 	require.NoError(t, err)
 	withComma := func(n int) string { return fmt.Sprintf("%d,%03d", n/1000, n%1000) }
-	require.Equal(t, 16384, fullQueryTextHeadChars)
+	require.Equal(t, 4000, fullQueryTextHeadChars)
 	require.Equal(t, 256, fullQueryTextPrefixChars)
 	require.Contains(t, string(readme), "first "+withComma(fullQueryTextHeadChars)+" characters of the batch")
 	require.Contains(t, string(readme), "the "+strconv.Itoa(fullQueryTextPrefixChars)+" characters before the statement")
+}
+
+func TestQueryTemplatesPlanGroupingAndFallback(t *testing.T) {
+	for name, tc := range map[string]struct {
+		query    string
+		parts    []string
+		notParts []string
+	}{
+		"top query": {
+			query: getSQLServerQueryTextAndPlanQuery(),
+			parts: []string{
+				// the plan of the statement
+				"OUTER APPLY sys.dm_exec_text_query_plan(qs.query_plan_handle, stats.statement_start_offset, stats.statement_end_offset)",
+				// the object id is only the object id for plans of objects
+				"CASE WHEN cp.objtype IS NULL OR cp.objtype IN ('Adhoc', 'Prepared') THEN NULL ELSE pa.objectid END",
+				"WHERE a.attribute IN ('objectid', 'dbid')",
+				"DB_NAME(st1.dbid)",
+				// an end offset of -1 is the end of the batch, in the statement text and in the returned offset
+				"WHEN -1 THEN DATALENGTH(st.text) ELSE stats.statement_end_offset END",
+				// nothing is returned unless the text is collected
+				"WHEN @collectFullText = 0 THEN N''",
+			},
+			notParts: []string{"dm_exec_query_plan(", "CROSS APPLY sys.dm_exec_sql_text(qs.plan_handle)"},
+		},
+		"query sample": {
+			query: getSQLServerQuerySamplesQuery(),
+			parts: []string{
+				"WHEN @collectFullText = 0 THEN N''",
+				"WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END",
+				// without batch text the input buffer is returned whole, with the offsets as they are
+				"ELSE COALESCE(o.TEXT, ib.event_info, '')",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, part := range tc.parts {
+				require.Contains(t, tc.query, part)
+			}
+			for _, part := range tc.notParts {
+				require.NotContains(t, tc.query, part)
+			}
+		})
+	}
 }

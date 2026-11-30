@@ -1910,9 +1910,10 @@ const (
 	// fullQueryTextHeadChars is how many leading characters of the batch come back for a statement after offset 0.
 	// The comment tags are read from the leading block comments of the batch, which the statement text does not
 	// contain. It bounds the batch text per row, so the worst case per scrape is about
-	// max_query_sample_count * (head + statement) characters, about 17 MB at 1,000 rows for ASCII text, whatever
-	// the size of the batch. The leading comment of the customer's largest batch is 683 characters.
-	fullQueryTextHeadChars = 16384
+	// max_query_sample_count * (head + prefix + statement) characters, about 4 MB at 1,000 rows plus the statements
+	// for ASCII text, whatever the size of the batch. 4000 is the longest nvarchar value that is not a large
+	// object, and the leading comment of the customer's largest batch is 683 characters.
+	fullQueryTextHeadChars = 4000
 	// colFullQueryTextHead is the column that carries those leading characters, empty for a statement at offset 0.
 	colFullQueryTextHead = "full_query_text_head"
 	// fullQueryTextPrefixChars is how many characters right before a statement after offset 0 come back. They only

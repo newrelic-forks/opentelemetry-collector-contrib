@@ -31,7 +31,7 @@
         ((CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END - r.statement_start_offset) / 2) + 1)
     ELSE COALESCE(o.TEXT, ib.event_info, '')
   END AS full_query_text,
-  CASE WHEN @collectFullText = 1 AND w.cut = 1 THEN ISNULL(SUBSTRING(o.TEXT, 1, @headChars), N'') ELSE N'' END AS full_query_text_head,
+  CASE WHEN @collectFullText = 1 AND w.cut = 1 THEN ISNULL(SUBSTRING(o.TEXT, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'') ELSE N'' END AS full_query_text_head,
   -- The characters right before the statement. They show whether a block comment directly precedes it. A start
   -- before position 1 returns only the characters up to the statement.
   CASE WHEN @collectFullText = 1 AND w.cut = 1 THEN ISNULL(SUBSTRING(o.TEXT, (r.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix,
@@ -88,6 +88,10 @@ OUTER APPLY sys.dm_exec_sql_text(r.plan_handle) AS o
 CROSS APPLY (
   SELECT CASE WHEN o.TEXT IS NOT NULL AND r.statement_start_offset > 0 THEN 1 ELSE 0 END AS cut
 ) AS w
+-- A prepared statement starts with its parameter declarations, (@P0 int,@P1 int), before the comments that hold the
+-- tags. dl.d is where that list ends: the first ) not followed by , or ). The head starts after the list when the
+-- list is longer than the head.
+CROSS APPLY (SELECT CASE WHEN @collectFullText = 1 AND w.cut = 1 AND LEFT(o.TEXT, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', o.TEXT) ELSE 0 END AS d) AS dl
 OUTER APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib
 WHERE (o.TEXT IS NULL OR o.TEXT NOT LIKE N'/* otel-collector */%')
 	AND (ib.event_info IS NULL OR ib.event_info NOT LIKE N'/* otel-collector */%')
