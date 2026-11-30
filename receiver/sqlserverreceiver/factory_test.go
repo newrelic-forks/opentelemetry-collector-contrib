@@ -129,6 +129,7 @@ func TestFactory(t *testing.T) {
 						MaxQuerySampleCount: 1000,
 						TopQueryCount:       250,
 						CollectionInterval:  time.Minute,
+						Timeout:             30 * time.Second,
 					},
 					QuerySample: QuerySample{
 						MaxRowsPerQuery: 100,
@@ -138,7 +139,9 @@ func TestFactory(t *testing.T) {
 						MaxProcedureSampleCount: 1000,
 						TopProcedureCount:       250,
 						CollectionInterval:      time.Minute,
+						Timeout:                 30 * time.Second,
 					},
+					QueryTimeout:         time.Minute,
 					MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 					LogsBuilderConfig:    metadata.DefaultLogsBuilderConfig(),
 				}

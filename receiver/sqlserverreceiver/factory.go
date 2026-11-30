@@ -69,12 +69,15 @@ func createDefaultConfig() component.Config {
 			MaxQuerySampleCount: 1000,
 			TopQueryCount:       250,
 			CollectionInterval:  time.Minute,
+			Timeout:             30 * time.Second,
 		},
 		TopProcedureCollection: TopProcedureCollection{
 			MaxProcedureSampleCount: 1000,
 			TopProcedureCount:       250,
 			CollectionInterval:      time.Minute,
+			Timeout:                 30 * time.Second,
 		},
+		QueryTimeout: time.Minute,
 	}
 }
 
