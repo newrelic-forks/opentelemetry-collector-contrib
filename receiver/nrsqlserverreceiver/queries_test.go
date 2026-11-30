@@ -5,9 +5,11 @@ package nrsqlserverreceiver
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -426,4 +428,58 @@ func TestTopQueryGroupingStepDoesNotReadBatchText(t *testing.T) {
 	grouping := regexp.MustCompile(`--[^\n]*`).ReplaceAllString(query[:end], "")
 	require.NotContains(t, grouping, "dm_exec_sql_text")
 	require.Contains(t, grouping, "dm_exec_plan_attributes")
+}
+
+func TestCommentSourceTextCases(t *testing.T) {
+	keys := []string{"nr_service_guid"}
+	const statement = "SELECT 1"
+	tag := func(g string) string { return "/* nr_service_guid=" + g + " */ " }
+
+	for name, tc := range map[string]struct {
+		fullText, head string
+		startOffset    int
+		wantTag        string
+	}{
+		"the head holds the tag":                           {fullText: "x; " + statement, head: tag("H") + "SELECT 0; ", startOffset: 6, wantTag: "nr_service_guid=H"},
+		"the head wins over the text before the statement": {fullText: tag("W") + statement, head: tag("H") + "SELECT 0; ", startOffset: 2 * len(tag("W")), wantTag: "nr_service_guid=H"},
+		"parameter declarations before the head tag":       {fullText: "x; " + statement, head: "(@p1 int)" + tag("P") + "SELECT 0; ", startOffset: 6, wantTag: "nr_service_guid=P"},
+		"no head and a tag before the statement":           {fullText: tag("T") + "SELECT 0; " + statement, startOffset: 2 * len(tag("T")+"SELECT 0; "), wantTag: "nr_service_guid=T"},
+		"no head and parameter declarations":               {fullText: "(@p1 int)" + tag("Q") + "SELECT 0; " + statement, startOffset: 2 * len("(@p1 int)"+tag("Q")+"SELECT 0; "), wantTag: "nr_service_guid=Q"},
+		"no head and no comment":                           {fullText: "SELECT 0; " + statement, startOffset: 2 * len("SELECT 0; "), wantTag: ""},
+		"no head and a start offset of 0":                  {fullText: tag("Z") + statement, startOffset: 0, wantTag: "nr_service_guid=Z"},
+		"a start offset past the end of the text":          {fullText: tag("E") + statement, startOffset: 10000, wantTag: "nr_service_guid=E"},
+		"the head has no tag":                              {fullText: "x; " + statement, head: "SELECT 0; ", startOffset: 6, wantTag: ""},
+		"a head that is only a comment":                    {fullText: "x; " + statement, head: tag("O"), startOffset: 6, wantTag: "nr_service_guid=O"},
+		"an empty text":                                    {fullText: "", head: "", startOffset: 0, wantTag: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := sqlcomments.ExtractAndFilterComments(commentSourceText(tc.fullText, tc.head, tc.startOffset), keys)
+			require.Equal(t, tc.wantTag, got)
+		})
+	}
+
+	t.Run("a leading comment longer than the head is not read", func(t *testing.T) {
+		long := "/* nr_service_guid=L,filler=" + strings.Repeat("z", 2*fullQueryTextHeadChars) + " */ SELECT 0; "
+		text := long + statement
+		head := text[:fullQueryTextHeadChars]
+		require.Empty(t, sqlcomments.ExtractAndFilterComments(commentSourceText(statement, head, 0), keys))
+		require.Equal(t, "nr_service_guid=L", sqlcomments.ExtractAndFilterComments(commentSourceText(text, "", 2*len(long)), keys))
+	})
+	t.Run("a leading comment that ends exactly at the end of the head is read", func(t *testing.T) {
+		comment := "/* nr_service_guid=X,filler="
+		comment += strings.Repeat("z", fullQueryTextHeadChars-len(comment)-len(" */")) + " */"
+		require.Len(t, comment, fullQueryTextHeadChars)
+		head := (comment + "SELECT 0; " + statement)[:fullQueryTextHeadChars]
+		require.Equal(t, "nr_service_guid=X", sqlcomments.ExtractAndFilterComments(commentSourceText("", head, 0), keys))
+	})
+}
+
+func TestREADMEDocumentsTheHeadAndPrefixSizes(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	require.NoError(t, err)
+	withComma := func(n int) string { return fmt.Sprintf("%d,%03d", n/1000, n%1000) }
+	require.Equal(t, 16384, fullQueryTextHeadChars)
+	require.Equal(t, 256, fullQueryTextPrefixChars)
+	require.Contains(t, string(readme), "first "+withComma(fullQueryTextHeadChars)+" characters of the batch")
+	require.Contains(t, string(readme), "the "+strconv.Itoa(fullQueryTextPrefixChars)+" characters before the statement")
 }
