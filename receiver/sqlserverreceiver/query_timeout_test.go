@@ -52,11 +52,11 @@ func TestValidateTimeouts(t *testing.T) {
 		mutate  func(*Config)
 		wantErr string
 	}{
-		"defaults are valid":            {mutate: func(*Config) {}},
-		"zero means no timeout":         {mutate: func(c *Config) { c.QuerySample.Timeout = 0 }},
-		"query sample timeout negative": {mutate: func(c *Config) { c.QuerySample.Timeout = -time.Second }, wantErr: "query_sample_collection.timeout"},
-		"query sample timeout too long": {mutate: func(c *Config) { c.QuerySample.Timeout = 11 * time.Second }, wantErr: "collection_interval"},
-		"negative query timeout":        {mutate: func(c *Config) { c.QueryTimeout = -time.Second }, wantErr: "query_timeout"},
+		"defaults are valid":                        {mutate: func(*Config) {}},
+		"zero means no timeout":                     {mutate: func(c *Config) { c.QuerySample.Timeout = 0 }},
+		"query sample timeout negative":             {mutate: func(c *Config) { c.QuerySample.Timeout = -time.Second }, wantErr: "query_sample_collection.timeout"},
+		"query sample timeout longer than interval": {mutate: func(c *Config) { c.QuerySample.Timeout = 30 * time.Second }},
+		"negative query timeout":                    {mutate: func(c *Config) { c.QueryTimeout = -time.Second }, wantErr: "query_timeout"},
 		"negative top query timeout": {
 			mutate:  func(c *Config) { c.TopQueryCollection.Timeout = -time.Second },
 			wantErr: "top_query_collection.timeout",

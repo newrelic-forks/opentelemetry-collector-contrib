@@ -36,7 +36,7 @@ $defs:
         type: integer
         x-customType: uint64
       timeout:
-        description: Timeout bounds one query sample run, including its idle-blocker lookup. It must not be longer than collection_interval, so that the next run can start within one interval of the previous run ending. Zero means no timeout.
+        description: Timeout bounds one query sample run, including its idle-blocker lookup. The next run starts collection_interval after this one ends, so a longer timeout means more time spent on the server. Zero means no timeout.
         type: string
         format: duration
   top_procedure_collection:

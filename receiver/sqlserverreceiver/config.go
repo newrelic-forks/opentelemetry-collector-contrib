@@ -18,9 +18,9 @@ import (
 type QuerySample struct {
 	MaxRowsPerQuery uint64 `mapstructure:"max_rows_per_query"`
 
-	// Timeout bounds one query sample run, including its idle-blocker lookup. It must
-	// not be longer than collection_interval, so that the next run can start within
-	// one interval of the previous run ending. Zero means no timeout.
+	// Timeout bounds one query sample run, including its idle-blocker lookup. The next
+	// run starts collection_interval after this one ends, so a longer timeout means
+	// more time spent on the server. Zero means no timeout.
 	Timeout time.Duration `mapstructure:"timeout"`
 
 	// CollectFullQueryText makes db.query.text carry the whole SQL batch the
@@ -235,9 +235,6 @@ func (cfg *Config) validateTimeouts() error {
 	}
 	if cfg.QuerySample.Timeout < 0 {
 		return errors.New("`query_sample_collection.timeout` must not be negative")
-	}
-	if cfg.QuerySample.Timeout > cfg.ControllerConfig.CollectionInterval {
-		return errors.New("`query_sample_collection.timeout` must not be greater than `collection_interval`")
 	}
 	return nil
 }

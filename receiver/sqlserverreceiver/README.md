@@ -93,7 +93,7 @@ sql_server:
     timeout: 30s                               # maximum duration of one top query run. 0s means no timeout.
   query_sample_collection:                     # this collection exports the currently (relate to the query time) executing queries as logs
     max_rows_per_query: 100                    # the maximum number of samples to return for one single query.
-    timeout: 5s                                # maximum duration of one sample run. Must not be longer than collection_interval. 0s means no timeout.
+    timeout: 5s                                # maximum duration of one sample run. 0s means no timeout.
   top_procedure_collection:                    # this collection exports aggregated stored procedure statistics as logs
     max_procedure_sample_count: 1000           # maximum number of procedures to consider as candidates in a single run.
     top_procedure_count: 250                   # The maximum number of procedures to report in a single run.
