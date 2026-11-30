@@ -344,11 +344,13 @@ func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, err
 		cancel()
 	case getSQLServerQuerySamplesQuery(s.config.QuerySample.needsBatchText()):
 		isQuerySample = true
-		// The controller ticks at collection_interval and runs the scrape back to back
-		// when a run is slower than that, so pace query samples from the end of the
-		// previous run instead of from the tick.
-		if time.Since(s.lastSampleEnd) < s.config.ControllerConfig.CollectionInterval {
-			s.logger.Debug("Skipping the collection of query samples because the collection interval has not elapsed since the last run ended")
+		// A run that is slower than the interval leaves a tick waiting, and the loop would
+		// start the next run straight away. Skip such a tick: the next run starts on the
+		// first tick at least a tenth of the interval after the previous run ended. The
+		// margin is small so that a run which finishes just after a tick keeps the
+		// normal cadence instead of waiting for the tick after that.
+		if time.Since(s.lastSampleEnd) < s.config.ControllerConfig.CollectionInterval/10 {
+			s.logger.Debug("Skipping the collection of query samples because the previous run ended too recently")
 			return plog.NewLogs(), nil
 		}
 		resources, err = s.scrapeQuerySamples(ctx)

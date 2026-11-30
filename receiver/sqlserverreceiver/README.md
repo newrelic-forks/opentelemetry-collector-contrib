@@ -104,7 +104,7 @@ sql_server:
 
 Defaults: `query_sample_collection.timeout` is 5s, `top_query_collection.timeout` and `top_procedure_collection.timeout` are 30s, and `query_timeout` is 1m. The sample default is shorter because its runs are paced at `collection_interval`.
 
-A query that reaches its timeout is cancelled on the server and its run fails with `context deadline exceeded`. Rows read before the deadline are dropped, so a timed-out run never exports a partial result. Index physical stats can run longer than the metric default on large databases, so raise `query_timeout` if those metrics are missing with timeout errors. The next run of a query sample starts once `collection_interval` has passed since the previous run ended.
+A query that reaches its timeout is cancelled on the server and its run fails with `context deadline exceeded`. Rows read before the deadline are dropped, so a timed-out run never exports a partial result. Index physical stats can run longer than the metric default on large databases, so raise `query_timeout` if those metrics are missing with timeout errors. Query samples run once per `collection_interval`. If a sample run takes longer than the interval, the next run starts on the first collection tick after it ends, so runs never overlap.
 
 The following settings are optional:
 - `collection_interval` (default = `10s`): The interval at which metrics should be emitted by this receiver.
