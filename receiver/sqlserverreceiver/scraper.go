@@ -57,6 +57,10 @@ const (
 	versionQueryTimeout = 5 * time.Second
 )
 
+// querySampleTimeout bounds a single query sample run, including its idle-blocker
+// lookup. It is a variable so tests can shorten it.
+var querySampleTimeout = 5 * time.Second
+
 type performanceCounterKey struct {
 	object   string
 	counter  string
@@ -84,6 +88,7 @@ type sqlServerScraperHelper struct {
 	cache                     *lru.Cache[string, int64]
 	performanceCounterSamples map[performanceCounterKey]performanceCounterSample
 	lastExecutionTimestamp    time.Time
+	lastSampleEnd             time.Time
 	now                       func() time.Time
 	obfuscator                *obfuscator
 	serviceInstanceID         string
@@ -281,6 +286,15 @@ func (s *sqlServerScraperHelper) ScrapeMetrics(ctx context.Context) (pmetric.Met
 	return s.mb.Emit(), nil
 }
 
+// scrapeQuerySamples runs one query sample under querySampleTimeout and records when
+// the run ended, so that the next run is paced from that point.
+func (s *sqlServerScraperHelper) scrapeQuerySamples(ctx context.Context) (pcommon.Resource, error) {
+	ctx, cancel := context.WithTimeout(ctx, querySampleTimeout)
+	defer cancel()
+	defer func() { s.lastSampleEnd = time.Now() }()
+	return s.recordDatabaseSampleQuery(ctx)
+}
+
 func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, error) {
 	s.ensureInstanceInfo(ctx)
 
@@ -296,7 +310,14 @@ func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, err
 		resources, err = s.recordDatabaseQueryTextAndPlan(ctx)
 	case getSQLServerQuerySamplesQuery(s.config.QuerySample.needsBatchText()):
 		isQuerySample = true
-		resources, err = s.recordDatabaseSampleQuery(ctx)
+		// The controller ticks at collection_interval and runs the scrape back to back
+		// when a run is slower than that, so pace query samples from the end of the
+		// previous run instead of from the tick.
+		if time.Since(s.lastSampleEnd) < s.config.ControllerConfig.CollectionInterval {
+			s.logger.Debug("Skipping the collection of query samples because the collection interval has not elapsed since the last run ended")
+			return plog.NewLogs(), nil
+		}
+		resources, err = s.scrapeQuerySamples(ctx)
 	case getSQLServerTopProcedureQuery():
 		if int(math.Ceil(time.Since(s.lastExecutionTimestamp).Seconds())) < int(s.config.TopProcedureCollection.CollectionInterval.Seconds()) {
 			s.logger.Debug("Skipping the collection of top procedures because the current time has not yet exceeded the last execution time plus the specified collection interval")
@@ -2600,6 +2621,12 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 		append([]any{sql.Named("top", s.config.QuerySample.MaxRowsPerQuery)}, s.databaseFilter.args()...)...,
 	)
 	resources := pcommon.NewResource()
+	// QueryRows stops reading when the context is done without returning an error,
+	// so rows fetched before the deadline may be incomplete. Drop them rather than
+	// emit a truncated sample.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return resources, fmt.Errorf("query sample did not complete: %w", ctxErr)
+	}
 	if err != nil {
 		if !errors.Is(err, sqlquery.ErrNullValueWarning) {
 			return resources, fmt.Errorf("sqlServerScraperHelper failed getting log rows: %w", err)
@@ -2645,6 +2672,9 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 			ctx,
 			sql.Named("top", s.config.QuerySample.MaxRowsPerQuery),
 		)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return resources, fmt.Errorf("query sample did not complete: %w", ctxErr)
+		}
 		if idleErr != nil {
 			s.logger.Warn("problems encountered getting idle blocker log rows", zap.Error(idleErr))
 		}
