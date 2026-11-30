@@ -90,13 +90,19 @@ sql_server:
     max_query_sample_count: 1000               # maximum number query we store in cache for top queries.
     top_query_count: 250                       # The maximum number of active queries to report in a single run.
     collection_interval: 60s                   # collection interval for top query collection specifically
+    timeout: 0s                                # maximum duration of one top query run. 0s means no timeout.
   query_sample_collection:                     # this collection exports the currently (relate to the query time) executing queries as logs
     max_rows_per_query: 100                    # the maximum number of samples to return for one single query.
+    timeout: 5s                                # maximum duration of one sample run. Must not be longer than collection_interval. 0s means no timeout.
   top_procedure_collection:                    # this collection exports aggregated stored procedure statistics as logs
     max_procedure_sample_count: 1000           # maximum number of procedures to consider as candidates in a single run.
     top_procedure_count: 250                   # The maximum number of procedures to report in a single run.
     collection_interval: 60s                   # collection interval for top procedure collection specifically
+    timeout: 0s                                # maximum duration of one top procedure run. 0s means no timeout.
+  query_timeout: 0s                            # maximum duration of one run of each metric query. 0s means no timeout.
 ```
+
+A query that reaches its timeout is cancelled on the server and its run fails with `context deadline exceeded`. Rows read before the deadline are dropped, so a timed-out run never exports a partial result. The next run of a query sample starts once `collection_interval` has passed since the previous run ended.
 
 The following settings are optional:
 - `collection_interval` (default = `10s`): The interval at which metrics should be emitted by this receiver.

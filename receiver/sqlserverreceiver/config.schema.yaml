@@ -35,6 +35,10 @@ $defs:
       max_rows_per_query:
         type: integer
         x-customType: uint64
+      timeout:
+        description: Timeout bounds one query sample run, including its idle-blocker lookup. It must not be longer than collection_interval, so that the next run can start within one interval of the previous run ending. Zero means no timeout.
+        type: string
+        format: duration
   top_procedure_collection:
     description: TopProcedureCollection configures the collection of stored procedure statistics. Candidate rows are fetched up to MaxProcedureSampleCount, then the TopProcedureCount procedures with the largest elapsed-time delta over the interval are reported.
     type: object
@@ -46,6 +50,10 @@ $defs:
       max_procedure_sample_count:
         type: integer
         x-customType: uint
+      timeout:
+        description: Timeout bounds one top procedure run. Zero means no timeout.
+        type: string
+        format: duration
       top_procedure_count:
         type: integer
         x-customType: uint
@@ -70,6 +78,10 @@ $defs:
       max_query_sample_count:
         type: integer
         x-customType: uint
+      timeout:
+        description: Timeout bounds one top query run. Zero means no timeout.
+        type: string
+        format: duration
       top_query_count:
         type: integer
         x-customType: uint
@@ -105,6 +117,10 @@ properties:
     x-customType: uint
   query_sample_collection:
     $ref: query_sample
+  query_timeout:
+    description: QueryTimeout bounds one run of each metric query. Zero means no timeout.
+    type: string
+    format: duration
   server:
     type: string
   top_procedure_collection:

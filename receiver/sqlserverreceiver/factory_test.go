@@ -132,6 +132,7 @@ func TestFactory(t *testing.T) {
 					},
 					QuerySample: QuerySample{
 						MaxRowsPerQuery: 100,
+						Timeout:         5 * time.Second,
 					},
 					TopProcedureCollection: TopProcedureCollection{
 						MaxProcedureSampleCount: 1000,

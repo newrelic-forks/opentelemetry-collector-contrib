@@ -18,6 +18,11 @@ import (
 type QuerySample struct {
 	MaxRowsPerQuery uint64 `mapstructure:"max_rows_per_query"`
 
+	// Timeout bounds one query sample run, including its idle-blocker lookup. It must
+	// not be longer than collection_interval, so that the next run can start within
+	// one interval of the previous run ending. Zero means no timeout.
+	Timeout time.Duration `mapstructure:"timeout"`
+
 	// CollectFullQueryText makes db.query.text carry the whole SQL batch the
 	// statement came from, rather than just the statement, for the
 	// db.server.query_sample event.
@@ -66,6 +71,8 @@ type TopProcedureCollection struct {
 	TopProcedureCount       uint `mapstructure:"top_procedure_count"`
 	// CollectionInterval throttles the query and sets the window the deltas cover.
 	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// Timeout bounds one top procedure run. Zero means no timeout.
+	Timeout time.Duration `mapstructure:"timeout"`
 
 	// prevent unkeyed literal initialization
 	_ struct{}
@@ -81,6 +88,8 @@ type TopQueryCollection struct {
 	MaxQuerySampleCount uint          `mapstructure:"max_query_sample_count"`
 	TopQueryCount       uint          `mapstructure:"top_query_count"`
 	CollectionInterval  time.Duration `mapstructure:"collection_interval"`
+	// Timeout bounds one top query run. Zero means no timeout.
+	Timeout time.Duration `mapstructure:"timeout"`
 
 	// CollectFullQueryText makes db.query.text carry the whole SQL batch the
 	// statement came from, rather than just the statement, for the
@@ -113,6 +122,9 @@ type Config struct {
 	QuerySample QuerySample `mapstructure:"query_sample_collection"`
 
 	TopProcedureCollection TopProcedureCollection `mapstructure:"top_procedure_collection"`
+
+	// QueryTimeout bounds one run of each metric query. Zero means no timeout.
+	QueryTimeout time.Duration `mapstructure:"query_timeout"`
 
 	// ConnectionPool tunes the shared database connection pool used by all
 	// scrapers of this receiver.
@@ -153,6 +165,10 @@ func (cfg *Config) Validate() error {
 
 	if cfg.TopQueryCollection.LookbackTime < 0 {
 		return errors.New("lookback_time cannot have negative values")
+	}
+
+	if err := cfg.validateTimeouts(); err != nil {
+		return err
 	}
 
 	if cfg.TopQueryCollection.MaxQuerySampleCount > 10000 {
@@ -205,6 +221,25 @@ func (cfg *Config) Validate() error {
 	cfg.isDirectDBConnectionEnabled, err = directDBConnectionEnabled(cfg)
 
 	return err
+}
+
+func (cfg *Config) validateTimeouts() error {
+	if cfg.QueryTimeout < 0 {
+		return errors.New("`query_timeout` must not be negative")
+	}
+	if cfg.TopQueryCollection.Timeout < 0 {
+		return errors.New("`top_query_collection.timeout` must not be negative")
+	}
+	if cfg.TopProcedureCollection.Timeout < 0 {
+		return errors.New("`top_procedure_collection.timeout` must not be negative")
+	}
+	if cfg.QuerySample.Timeout < 0 {
+		return errors.New("`query_sample_collection.timeout` must not be negative")
+	}
+	if cfg.QuerySample.Timeout > cfg.ControllerConfig.CollectionInterval {
+		return errors.New("`query_sample_collection.timeout` must not be greater than `collection_interval`")
+	}
+	return nil
 }
 
 func (cfg *Config) validateConnectionPool() error {

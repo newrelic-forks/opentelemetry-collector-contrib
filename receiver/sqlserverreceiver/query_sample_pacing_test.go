@@ -100,15 +100,12 @@ func TestQuerySampleFailedRunStillPacesNextRun(t *testing.T) {
 // When the deadline cancels the query, the driver stops reading without an error.
 // The rows read so far must be dropped, not emitted as a complete sample.
 func TestQuerySampleTimeoutCancelsRunAndDropsPartialRows(t *testing.T) {
-	original := querySampleTimeout
-	querySampleTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { querySampleTimeout = original })
-
 	scraper := newQuerySamplePacingScraper(t, time.Minute)
-	scraper.client = &sampleRunClient{run: func(ctx context.Context) ([]sqlquery.StringMap, error) {
+	scraper.config.QuerySample.Timeout = 50 * time.Millisecond
+	scraper.client = deadlineClient{inner: &sampleRunClient{run: func(ctx context.Context) ([]sqlquery.StringMap, error) {
 		<-ctx.Done()
 		return []sqlquery.StringMap{{"session_id": "51"}}, nil
-	}}
+	}}}
 
 	start := time.Now()
 	logs, err := scraper.ScrapeLogs(t.Context())
