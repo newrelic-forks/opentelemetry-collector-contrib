@@ -354,12 +354,16 @@ func parseMySQLMetadataColumns(raw string) ([]any, error) {
 // per column within an index, grouped client-side by index name below, since MySQL has
 // no single-row-per-index representation to aggregate server-side the way columns/FKs do.
 type mysqlMetadataIndexKeyPart struct {
-	Name        string `json:"name"`
-	NonUnique   int64  `json:"non_unique"`
-	IndexType   string `json:"index_type"`
-	ColumnName  string `json:"column_name"`
-	SeqInIndex  int64  `json:"seq_in_index"`
-	Cardinality *int64 `json:"cardinality"`
+	Name        string  `json:"name"`
+	NonUnique   int64   `json:"non_unique"`
+	IndexType   string  `json:"index_type"`
+	ColumnName  *string `json:"column_name"`
+	SeqInIndex  int64   `json:"seq_in_index"`
+	Cardinality *int64  `json:"cardinality"`
+	// Expression is only non-empty for a functional index (MySQL >= 8.0.13), whose key
+	// part has no plain column reference -- ColumnName is NULL for that key part, and
+	// the indexed expression is the only indication of what it actually indexes.
+	Expression string `json:"expression"`
 }
 
 // parseMySQLMetadataIndexes decodes a JSON_ARRAYAGG indexes value (one entry per
@@ -387,6 +391,7 @@ func parseMySQLMetadataIndexes(raw string) ([]any, error) {
 		indexType   string
 		columnNames []string
 		cardinality int64
+		expressions []string
 	}
 	order := make([]string, 0)
 	byName := make(map[string]*indexAccum)
@@ -398,7 +403,12 @@ func parseMySQLMetadataIndexes(raw string) ([]any, error) {
 			byName[kp.Name] = acc
 			order = append(order, kp.Name)
 		}
-		acc.columnNames = append(acc.columnNames, kp.ColumnName)
+		if kp.ColumnName != nil {
+			acc.columnNames = append(acc.columnNames, *kp.ColumnName)
+		}
+		if kp.Expression != "" {
+			acc.expressions = append(acc.expressions, kp.Expression)
+		}
 		if kp.Cardinality != nil {
 			acc.cardinality = *kp.Cardinality
 		}
@@ -407,13 +417,17 @@ func parseMySQLMetadataIndexes(raw string) ([]any, error) {
 	result := make([]any, 0, len(order))
 	for _, name := range order {
 		acc := byName[name]
-		result = append(result, map[string]any{
+		entry := map[string]any{
 			"name":         name,
 			"non_unique":   acc.nonUnique,
 			"index_type":   acc.indexType,
 			"column_names": strings.Join(acc.columnNames, ","),
 			"cardinality":  acc.cardinality,
-		})
+		}
+		if len(acc.expressions) > 0 {
+			entry["expression"] = strings.Join(acc.expressions, ",")
+		}
+		result = append(result, entry)
 	}
 	return result, nil
 }
@@ -494,6 +508,120 @@ func parseMySQLMetadataForeignKeys(raw string) ([]any, error) {
 	return result, nil
 }
 
+// mysqlMetadataPartitionRow mirrors one row of information_schema.PARTITIONS -- one row
+// per partition, or one row per subpartition when the table is subpartitioned.
+type mysqlMetadataPartitionRow struct {
+	Name                        string  `json:"name"`
+	SubpartitionName            *string `json:"subpartition_name"`
+	PartitionOrdinalPosition    int64   `json:"partition_ordinal_position"`
+	SubpartitionOrdinalPosition *int64  `json:"subpartition_ordinal_position"`
+	PartitionMethod             string  `json:"partition_method"`
+	SubpartitionMethod          *string `json:"subpartition_method"`
+	PartitionExpression         string  `json:"partition_expression"`
+	SubpartitionExpression      *string `json:"subpartition_expression"`
+	PartitionDescription        string  `json:"partition_description"`
+	TableRows                   int64   `json:"table_rows"`
+	DataLength                  int64   `json:"data_length"`
+}
+
+// parseMySQLMetadataPartitions decodes a JSON_ARRAYAGG partitions value (one entry per
+// partition, or one entry per subpartition when subpartitioned) and groups it
+// client-side into one entry per partition, with nested subpartitions ordered by
+// subpartition_ordinal_position -- mirroring group_partitions() in Datadog-style MySQL
+// collectors. table_rows/data_length are summed across a partition's subpartitions.
+func parseMySQLMetadataPartitions(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var rows []mysqlMetadataPartitionRow
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].PartitionOrdinalPosition != rows[j].PartitionOrdinalPosition {
+			return rows[i].PartitionOrdinalPosition < rows[j].PartitionOrdinalPosition
+		}
+		iPos, jPos := int64(0), int64(0)
+		if rows[i].SubpartitionOrdinalPosition != nil {
+			iPos = *rows[i].SubpartitionOrdinalPosition
+		}
+		if rows[j].SubpartitionOrdinalPosition != nil {
+			jPos = *rows[j].SubpartitionOrdinalPosition
+		}
+		return iPos < jPos
+	})
+
+	type partitionAccum struct {
+		ordinalPosition      int64
+		partitionMethod      string
+		partitionExpression  string
+		partitionDescription string
+		tableRows            int64
+		dataLength           int64
+		subpartitions        []any
+	}
+	order := make([]string, 0)
+	byName := make(map[string]*partitionAccum)
+	for i := range rows {
+		r := &rows[i]
+		acc, ok := byName[r.Name]
+		if !ok {
+			acc = &partitionAccum{
+				ordinalPosition:      r.PartitionOrdinalPosition,
+				partitionMethod:      r.PartitionMethod,
+				partitionExpression:  r.PartitionExpression,
+				partitionDescription: r.PartitionDescription,
+			}
+			byName[r.Name] = acc
+			order = append(order, r.Name)
+		}
+		acc.tableRows += r.TableRows
+		acc.dataLength += r.DataLength
+		if r.SubpartitionName != nil {
+			subpartitionOrdinal := int64(0)
+			if r.SubpartitionOrdinalPosition != nil {
+				subpartitionOrdinal = *r.SubpartitionOrdinalPosition
+			}
+			subpartitionMethod := ""
+			if r.SubpartitionMethod != nil {
+				subpartitionMethod = *r.SubpartitionMethod
+			}
+			subpartitionExpression := ""
+			if r.SubpartitionExpression != nil {
+				subpartitionExpression = *r.SubpartitionExpression
+			}
+			acc.subpartitions = append(acc.subpartitions, map[string]any{
+				"name":                          *r.SubpartitionName,
+				"subpartition_ordinal_position": subpartitionOrdinal,
+				"subpartition_method":           subpartitionMethod,
+				"subpartition_expression":       subpartitionExpression,
+				"table_rows":                    r.TableRows,
+				"data_length":                   r.DataLength,
+			})
+		}
+	}
+
+	result := make([]any, 0, len(order))
+	for _, name := range order {
+		acc := byName[name]
+		entry := map[string]any{
+			"name":                       name,
+			"partition_ordinal_position": acc.ordinalPosition,
+			"partition_method":           acc.partitionMethod,
+			"partition_expression":       acc.partitionExpression,
+			"partition_description":      acc.partitionDescription,
+			"table_rows":                 acc.tableRows,
+			"data_length":                acc.dataLength,
+		}
+		if len(acc.subpartitions) > 0 {
+			entry["subpartitions"] = acc.subpartitions
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
 // scrapeTableMetadataFunc collects db.server.table_metadata: a full structural and
 // size inventory of every base table, refreshed on its own slower interval since
 // structure changes rarely.
@@ -516,7 +644,7 @@ func (m *mySQLScraper) scrapeTableMetadataFunc(context.Context) (plog.Logs, erro
 }
 
 func (m *mySQLScraper) scrapeTableMetadata(now pcommon.Timestamp, errs *scrapererror.ScrapeErrors) {
-	rows, err := m.sqlclient.getTableMetadata(m.config.TableMetadataCollection.MaxTables)
+	rows, err := m.sqlclient.getTableMetadata(m.config.TableMetadataCollection.MaxTables, m.detectedVersion.supportsIndexExpression())
 	if err != nil {
 		m.logger.Error("Failed to fetch table metadata", zap.Error(err))
 		errs.AddPartial(1, err)
@@ -543,6 +671,12 @@ func (m *mySQLScraper) scrapeTableMetadata(now pcommon.Timestamp, errs *scrapere
 			errs.AddPartial(1, err)
 			continue
 		}
+		partitions, err := parseMySQLMetadataPartitions(r.partitions)
+		if err != nil {
+			m.logger.Error("Failed to parse partitions for table", zap.String("schema", r.schemaName), zap.String("table", r.tableName), zap.Error(err))
+			errs.AddPartial(1, err)
+			continue
+		}
 
 		m.lb.RecordDbServerTableMetadataEvent(
 			context.Background(),
@@ -556,6 +690,7 @@ func (m *mySQLScraper) scrapeTableMetadata(now pcommon.Timestamp, errs *scrapere
 			columns,
 			indexes,
 			foreignKeys,
+			partitions,
 			r.rowCount,
 			r.dataBytes+r.indexBytes,
 			r.dataBytes,

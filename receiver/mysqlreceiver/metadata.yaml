@@ -258,7 +258,10 @@ attributes:
     description: The foreign keys defined on the table, each with name, column_names, referenced_schema, referenced_table_name, referenced_column_names, update_rule, and delete_rule.
     type: slice
   mysql.table.indexes:
-    description: The indexes defined on the table, each with name, non_unique, index_type, column_names, and cardinality.
+    description: The indexes defined on the table, each with name, non_unique, index_type, column_names, cardinality, and expression (the indexed expression, present only for a functional index).
+    type: slice
+  mysql.table.partitions:
+    description: The partitions defined on the table, if any, each with name, partition_method, partition_expression, row_count, size, and its subpartitions if subpartitioned.
     type: slice
   mysql.table.row_count:
     description: Row count, an estimate derived from InnoDB's internal statistics rather than a live count, except for MyISAM tables where it is exact.
@@ -451,6 +454,7 @@ events:
       - mysql.table.columns
       - mysql.table.indexes
       - mysql.table.foreign_keys
+      - mysql.table.partitions
       - mysql.table.row_count
       - mysql.table.size.total_bytes
       - mysql.table.size.data_bytes

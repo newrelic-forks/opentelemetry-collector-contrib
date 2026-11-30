@@ -1471,7 +1471,7 @@ type mockClient struct {
 	viewMetadataCallCount  int
 }
 
-func (c *mockClient) getTableMetadata(uint64) ([]tableMetadataRow, error) {
+func (c *mockClient) getTableMetadata(uint64, bool) ([]tableMetadataRow, error) {
 	c.tableMetadataCallCount++
 	if c.tableMetadataErr != nil {
 		return nil, c.tableMetadataErr
@@ -2555,6 +2555,76 @@ func TestScrapeTableMetadataGroupsCompositeIndex(t *testing.T) {
 	columnNames, ok := indexes.Slice().At(0).Map().Get("column_names")
 	require.True(t, ok)
 	assert.Equal(t, "status,created_at", columnNames.Str(), "columns must be ordered by seq_in_index, not JSON array order")
+}
+
+// A partitioned table's partitions, each with their own method/expression/row-count and
+// nested subpartitions, must be grouped client-side from the flat
+// INFORMATION_SCHEMA.PARTITIONS rows (one row per partition, or one row per subpartition
+// when subpartitioning is used) into one entry per partition.
+func TestScrapeTableMetadataGroupsPartitions(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "sales", engine: "InnoDB",
+				columns: `[{"name":"id","column_type":"int","nullable":"NO","ordinal_position":1}]`,
+				indexes: "[]", foreignKeys: "[]",
+				partitions: `[{"name":"p0","subpartition_name":"p0sp0","partition_ordinal_position":1,"subpartition_ordinal_position":1,` +
+					`"partition_method":"RANGE","subpartition_method":"HASH","partition_expression":"YEAR(sale_date)",` +
+					`"subpartition_expression":"id","partition_description":"2024","table_rows":100,"data_length":16384},` +
+					`{"name":"p0","subpartition_name":"p0sp1","partition_ordinal_position":1,"subpartition_ordinal_position":2,` +
+					`"partition_method":"RANGE","subpartition_method":"HASH","partition_expression":"YEAR(sale_date)",` +
+					`"subpartition_expression":"id","partition_description":"2024","table_rows":50,"data_length":8192}]`,
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	partitions, ok := record.Attributes().Get("mysql.table.partitions")
+	require.True(t, ok, "a partitioned table must report mysql.table.partitions")
+	require.Equal(t, 1, partitions.Slice().Len(), "both subpartition rows must group into a single partition entry")
+
+	partition := partitions.Slice().At(0).Map()
+	rows, ok := partition.Get("table_rows")
+	require.True(t, ok)
+	assert.Equal(t, int64(150), rows.Int(), "table_rows must sum across subpartitions")
+
+	subpartitions, ok := partition.Get("subpartitions")
+	require.True(t, ok)
+	assert.Equal(t, 2, subpartitions.Slice().Len())
+}
+
+// A functional index (MySQL 8.0.13+) has no plain column reference for that key part --
+// column_name comes back NULL -- so the indexed expression must be reported via a
+// separate expression field, or the index shows up with no indication of what it
+// actually indexes.
+func TestScrapeTableMetadataFunctionalIndexReportsExpression(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "users", engine: "InnoDB",
+				columns:     `[{"name":"email","column_type":"varchar(255)","nullable":"NO","ordinal_position":1}]`,
+				indexes:     `[{"name":"idx_email_lower","non_unique":1,"index_type":"BTREE","column_name":null,"seq_in_index":1,"expression":"lower(` + "`email`" + `)"}]`,
+				foreignKeys: "[]",
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	indexes, ok := record.Attributes().Get("mysql.table.indexes")
+	require.True(t, ok)
+	require.Equal(t, 1, indexes.Slice().Len())
+
+	expression, ok := indexes.Slice().At(0).Map().Get("expression")
+	require.True(t, ok, "functional index must report its indexed expression")
+	assert.Equal(t, "lower(`email`)", expression.Str())
 }
 
 // A table with no foreign keys/indexes gets COALESCE'd to the literal text "[]" by the

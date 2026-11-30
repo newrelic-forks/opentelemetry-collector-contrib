@@ -118,7 +118,7 @@ type eventDbServerTableMetadata struct {
 	config EventConfig         // event config provided by user.
 }
 
-func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, tableNameAttributeValue string, mysqlTableEngineAttributeValue string, mysqlTableRowFormatAttributeValue string, mysqlTableCreateTimeAttributeValue string, mysqlTableColumnsAttributeValue []any, mysqlTableIndexesAttributeValue []any, mysqlTableForeignKeysAttributeValue []any, mysqlTableRowCountAttributeValue int64, mysqlTableSizeTotalBytesAttributeValue int64, mysqlTableSizeDataBytesAttributeValue int64, mysqlTableSizeIndexBytesAttributeValue int64) {
+func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, tableNameAttributeValue string, mysqlTableEngineAttributeValue string, mysqlTableRowFormatAttributeValue string, mysqlTableCreateTimeAttributeValue string, mysqlTableColumnsAttributeValue []any, mysqlTableIndexesAttributeValue []any, mysqlTableForeignKeysAttributeValue []any, mysqlTablePartitionsAttributeValue []any, mysqlTableRowCountAttributeValue int64, mysqlTableSizeTotalBytesAttributeValue int64, mysqlTableSizeDataBytesAttributeValue int64, mysqlTableSizeIndexBytesAttributeValue int64) {
 	if !e.config.Enabled {
 		return
 	}
@@ -139,6 +139,7 @@ func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp 
 	dp.Attributes().PutEmptySlice("mysql.table.columns").FromRaw(mysqlTableColumnsAttributeValue)
 	dp.Attributes().PutEmptySlice("mysql.table.indexes").FromRaw(mysqlTableIndexesAttributeValue)
 	dp.Attributes().PutEmptySlice("mysql.table.foreign_keys").FromRaw(mysqlTableForeignKeysAttributeValue)
+	dp.Attributes().PutEmptySlice("mysql.table.partitions").FromRaw(mysqlTablePartitionsAttributeValue)
 	dp.Attributes().PutInt("mysql.table.row_count", mysqlTableRowCountAttributeValue)
 	dp.Attributes().PutInt("mysql.table.size.total_bytes", mysqlTableSizeTotalBytesAttributeValue)
 	dp.Attributes().PutInt("mysql.table.size.data_bytes", mysqlTableSizeDataBytesAttributeValue)
@@ -425,8 +426,8 @@ func (lb *LogsBuilder) RecordDbServerQuerySampleEvent(ctx context.Context, times
 }
 
 // RecordDbServerTableMetadataEvent adds a log record of db.server.table_metadata event.
-func (lb *LogsBuilder) RecordDbServerTableMetadataEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, dbNamespaceAttributeValue string, tableNameAttributeValue string, mysqlTableEngineAttributeValue string, mysqlTableRowFormatAttributeValue string, mysqlTableCreateTimeAttributeValue string, mysqlTableColumnsAttributeValue []any, mysqlTableIndexesAttributeValue []any, mysqlTableForeignKeysAttributeValue []any, mysqlTableRowCountAttributeValue int64, mysqlTableSizeTotalBytesAttributeValue int64, mysqlTableSizeDataBytesAttributeValue int64, mysqlTableSizeIndexBytesAttributeValue int64) {
-	lb.eventDbServerTableMetadata.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), dbNamespaceAttributeValue, tableNameAttributeValue, mysqlTableEngineAttributeValue, mysqlTableRowFormatAttributeValue, mysqlTableCreateTimeAttributeValue, mysqlTableColumnsAttributeValue, mysqlTableIndexesAttributeValue, mysqlTableForeignKeysAttributeValue, mysqlTableRowCountAttributeValue, mysqlTableSizeTotalBytesAttributeValue, mysqlTableSizeDataBytesAttributeValue, mysqlTableSizeIndexBytesAttributeValue)
+func (lb *LogsBuilder) RecordDbServerTableMetadataEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, dbNamespaceAttributeValue string, tableNameAttributeValue string, mysqlTableEngineAttributeValue string, mysqlTableRowFormatAttributeValue string, mysqlTableCreateTimeAttributeValue string, mysqlTableColumnsAttributeValue []any, mysqlTableIndexesAttributeValue []any, mysqlTableForeignKeysAttributeValue []any, mysqlTablePartitionsAttributeValue []any, mysqlTableRowCountAttributeValue int64, mysqlTableSizeTotalBytesAttributeValue int64, mysqlTableSizeDataBytesAttributeValue int64, mysqlTableSizeIndexBytesAttributeValue int64) {
+	lb.eventDbServerTableMetadata.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), dbNamespaceAttributeValue, tableNameAttributeValue, mysqlTableEngineAttributeValue, mysqlTableRowFormatAttributeValue, mysqlTableCreateTimeAttributeValue, mysqlTableColumnsAttributeValue, mysqlTableIndexesAttributeValue, mysqlTableForeignKeysAttributeValue, mysqlTablePartitionsAttributeValue, mysqlTableRowCountAttributeValue, mysqlTableSizeTotalBytesAttributeValue, mysqlTableSizeDataBytesAttributeValue, mysqlTableSizeIndexBytesAttributeValue)
 }
 
 // RecordDbServerTopQueryEvent adds a log record of db.server.top_query event.

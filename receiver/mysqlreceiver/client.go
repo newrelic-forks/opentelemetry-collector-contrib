@@ -17,8 +17,7 @@ import (
 	"text/template"
 	"time"
 
-	// registers the mysql driver
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/hashicorp/go-version"
 	"go.opentelemetry.io/collector/component"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -100,6 +99,39 @@ func (v dbVersion) supportsQuerySampleText() bool {
 		return false
 	}
 	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLQuerySampleTextVersion)
+}
+
+// minMySQLIndexExpressionVersion is MySQL's floor for information_schema.STATISTICS.EXPRESSION,
+// which reports the indexed expression for a functional index. Functional indexes can't be
+// created before 8.0.13, so the column doesn't exist until then -- not just "8.0+", which
+// literally includes 8.0.0 through 8.0.12. MariaDB has no EXPRESSION column at any version.
+var minMySQLIndexExpressionVersion = version.Must(version.NewVersion("8.0.13"))
+
+// supportsIndexExpression reports whether information_schema.STATISTICS has an EXPRESSION
+// column (MySQL 8.0.13+). Absent on MySQL <8.0.13 and all MariaDB versions.
+func (v dbVersion) supportsIndexExpression() bool {
+	if !v.isValid() {
+		return false
+	}
+	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLIndexExpressionVersion)
+}
+
+// minMySQLHiddenViewDefinitionFixVersion is the MySQL version at which a non-definer user
+// with SHOW VIEW correctly sees information_schema.VIEWS.VIEW_DEFINITION. Below this
+// version, MySQL silently returns an empty VIEW_DEFINITION for any user other than the
+// view's original definer, even with SHOW VIEW granted -- a MySQL bug, not a permissions
+// gap. MariaDB never had this bug: it returns the real definition to any user who can see
+// the view, at every version.
+var minMySQLHiddenViewDefinitionFixVersion = version.Must(version.NewVersion("8.0.24"))
+
+// needsHiddenViewDefinitionFallback reports whether this server can hit the pre-8.0.24
+// definer-only VIEW_DEFINITION bug, meaning a SHOW CREATE VIEW fallback may be needed when
+// VIEW_DEFINITION comes back empty. False on MariaDB (never affected) and MySQL 8.0.24+.
+func (v dbVersion) needsHiddenViewDefinitionFallback() bool {
+	if !v.isValid() {
+		return false
+	}
+	return v.product == dbProductMySQL && v.version.LessThan(minMySQLHiddenViewDefinitionFixVersion)
 }
 
 // supportsReplicaStatus reports whether the server uses SHOW REPLICA STATUS
@@ -185,7 +217,7 @@ type client interface {
 	getActiveSessionCount() (int64, error)
 	getInnodbRedoLogStatsFromLogStatus() (innodbRedoLogStats, error)
 	getTableStats() ([]tableStats, error)
-	getTableMetadata(limit uint64) ([]tableMetadataRow, error)
+	getTableMetadata(limit uint64, includeIndexExpression bool) ([]tableMetadataRow, error)
 	getViewMetadata(limit uint64) ([]viewMetadataRow, error)
 	getAutoIncrementStats() ([]autoIncrementStats, error)
 	getTableIoWaitsStats() ([]tableIoWaitsStats, error)
@@ -675,19 +707,34 @@ type tableMetadataRow struct {
 	columns     string
 	indexes     string
 	foreignKeys string
+	partitions  string
 }
+
+// indexExpressionColumn/indexExpressionSelect select the JSON_OBJECT entry for a
+// functional index's indexed expression. EXPRESSION only exists in
+// information_schema.STATISTICS on MySQL 8.0.13+ (see supportsIndexExpression) --
+// querying for it on an older server, or on any MariaDB version, errors with an
+// unknown column, so the query must omit it entirely rather than COALESCE/fallback it.
+const indexExpressionSelect = ", 'expression', EXPRESSION"
 
 // getTableMetadata returns a structural and size inventory of every base table, one row
 // per table: engine, row format, create time, row count, size, and nested columns,
 // indexes, and foreign keys as JSON arrays (JSON_ARRAYAGG/JSON_OBJECT, MySQL 8.0+).
 // limit caps the number of tables returned, ordered by schema then table name for
-// deterministic truncation on very large schemas.
-func (c *mySQLClient) getTableMetadata(limit uint64) ([]tableMetadataRow, error) {
+// deterministic truncation on very large schemas. includeIndexExpression must only be
+// true when the connected server supports it (supportsIndexExpression) -- see
+// indexExpressionSelect.
+func (c *mySQLClient) getTableMetadata(limit uint64, includeIndexExpression bool) ([]tableMetadataRow, error) {
+	expressionSelect := ""
+	if includeIndexExpression {
+		expressionSelect = indexExpressionSelect
+	}
 	query := `
 SELECT
     t.TABLE_SCHEMA, t.TABLE_NAME, t.ENGINE, t.ROW_FORMAT, COALESCE(t.CREATE_TIME, ''),
     COALESCE(t.TABLE_ROWS, 0), COALESCE(t.DATA_LENGTH, 0), COALESCE(t.INDEX_LENGTH, 0),
-    COALESCE(c.columns, '[]'), COALESCE(i.indexes, '[]'), COALESCE(fk.foreign_keys, '[]')
+    COALESCE(c.columns, '[]'), COALESCE(i.indexes, '[]'), COALESCE(fk.foreign_keys, '[]'),
+    COALESCE(p.partitions, '[]')
 FROM information_schema.TABLES t
 LEFT JOIN (
     SELECT TABLE_SCHEMA, TABLE_NAME,
@@ -704,7 +751,7 @@ LEFT JOIN (
     SELECT TABLE_SCHEMA, TABLE_NAME,
         JSON_ARRAYAGG(JSON_OBJECT(
             'name', INDEX_NAME, 'non_unique', NON_UNIQUE, 'index_type', INDEX_TYPE,
-            'column_name', COLUMN_NAME, 'seq_in_index', SEQ_IN_INDEX, 'cardinality', CARDINALITY
+            'column_name', COLUMN_NAME, 'seq_in_index', SEQ_IN_INDEX, 'cardinality', CARDINALITY` + expressionSelect + `
         )) AS indexes
     FROM information_schema.STATISTICS
     WHERE TABLE_SCHEMA ` + systemSchemaExclusion + `
@@ -727,6 +774,22 @@ LEFT JOIN (
       AND kcu.TABLE_SCHEMA ` + systemSchemaExclusion + `
     GROUP BY kcu.TABLE_SCHEMA, kcu.TABLE_NAME
 ) fk ON fk.TABLE_SCHEMA = t.TABLE_SCHEMA AND fk.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN (
+    SELECT TABLE_SCHEMA, TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', PARTITION_NAME, 'subpartition_name', SUBPARTITION_NAME,
+            'partition_ordinal_position', PARTITION_ORDINAL_POSITION,
+            'subpartition_ordinal_position', SUBPARTITION_ORDINAL_POSITION,
+            'partition_method', PARTITION_METHOD, 'subpartition_method', SUBPARTITION_METHOD,
+            'partition_expression', PARTITION_EXPRESSION, 'subpartition_expression', SUBPARTITION_EXPRESSION,
+            'partition_description', PARTITION_DESCRIPTION,
+            'table_rows', TABLE_ROWS, 'data_length', DATA_LENGTH
+        )) AS partitions
+    FROM information_schema.PARTITIONS
+    WHERE TABLE_SCHEMA ` + systemSchemaExclusion + `
+      AND PARTITION_NAME IS NOT NULL
+    GROUP BY TABLE_SCHEMA, TABLE_NAME
+) p ON p.TABLE_SCHEMA = t.TABLE_SCHEMA AND p.TABLE_NAME = t.TABLE_NAME
 WHERE t.TABLE_SCHEMA ` + systemSchemaExclusion + `
   AND t.TABLE_TYPE = 'BASE TABLE'
 ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME
@@ -742,7 +805,7 @@ LIMIT ?;`
 	for rows.Next() {
 		var r tableMetadataRow
 		if err := rows.Scan(&r.schemaName, &r.tableName, &r.engine, &r.rowFormat, &r.createTime,
-			&r.rowCount, &r.dataBytes, &r.indexBytes, &r.columns, &r.indexes, &r.foreignKeys); err != nil {
+			&r.rowCount, &r.dataBytes, &r.indexBytes, &r.columns, &r.indexes, &r.foreignKeys, &r.partitions); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -795,7 +858,76 @@ LIMIT ?;`
 		}
 		results = append(results, r)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if c.dbVersion.needsHiddenViewDefinitionFallback() {
+		c.fillHiddenViewDefinitions(results)
+	}
+	return results, nil
+}
+
+// fillHiddenViewDefinitions works around MySQL's pre-8.0.24 bug where a non-definer user
+// sees an empty VIEW_DEFINITION even with SHOW VIEW granted: for each row whose definition
+// came back empty, it falls back to SHOW CREATE VIEW. The moment SHOW VIEW is denied for
+// one view (MySQL error 1142, ER_TABLEACCESS_DENIED_ERROR), it stops attempting the
+// fallback for every remaining row -- once denied, every other view in this result set
+// would fail the same way, so there is no point retrying a doomed call per view.
+func (c *mySQLClient) fillHiddenViewDefinitions(rows []viewMetadataRow) {
+	for i := range rows {
+		r := &rows[i]
+		if r.definition != "" {
+			continue
+		}
+		definition, err := c.showCreateViewDefinition(r.schemaName, r.viewName)
+		if err != nil {
+			var mysqlErr *mysql.MySQLError
+			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1142 {
+				return
+			}
+			continue
+		}
+		r.definition = definition
+	}
+}
+
+// quoteMySQLIdentifier quotes a MySQL identifier for safe interpolation into a statement
+// that has no parameter-placeholder support (SHOW CREATE VIEW does not accept bind
+// parameters for the view name), doubling any backtick already in the identifier so it
+// cannot be used to break out of the quoted form.
+func quoteMySQLIdentifier(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// showCreateViewDefinitionPattern extracts the body of a CREATE VIEW statement, after the
+// `view_name` AS marker, as returned by SHOW CREATE VIEW's "Create View" column.
+var showCreateViewDefinitionPattern = regexp.MustCompile(`(?is)\bAS\s+(.*)$`)
+
+// showCreateViewDefinition runs SHOW CREATE VIEW for one view and extracts its SELECT body.
+func (c *mySQLClient) showCreateViewDefinition(schemaName, viewName string) (string, error) {
+	// #nosec G202 -- SHOW CREATE VIEW has no bind-parameter support for identifiers;
+	// quoteMySQLIdentifier escapes backticks to prevent breaking out of the quoted form.
+	query := "SHOW CREATE VIEW " + quoteMySQLIdentifier(schemaName) + "." + quoteMySQLIdentifier(viewName)
+	rows, err := c.client.Query(query)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		return "", rows.Err()
+	}
+	var view, createView, characterSetClient, collationConnection string
+	if err := rows.Scan(&view, &createView, &characterSetClient, &collationConnection); err != nil {
+		return "", err
+	}
+
+	match := showCreateViewDefinitionPattern.FindStringSubmatch(createView)
+	if match == nil {
+		return "", errors.New("SHOW CREATE VIEW: could not locate AS clause in Create View output")
+	}
+	return match[1], rows.Err()
 }
 
 // autoIncrementColumnMaxValueCase picks the max value an auto_increment

@@ -1020,8 +1020,9 @@ Structural inventory and size of a table, including its columns, indexes, foreig
 | mysql.table.row_format | The physical storage format of table rows (e.g. Dynamic, Compact). | Any Str | - |
 | mysql.table.create_time | ISO 8601 timestamp of when the table was created. | Any Str | - |
 | mysql.table.columns | The columns defined on the table, each with name, column_type, default, nullable, ordinal_position, key, and extra. | Any Slice | - |
-| mysql.table.indexes | The indexes defined on the table, each with name, non_unique, index_type, column_names, and cardinality. | Any Slice | - |
+| mysql.table.indexes | The indexes defined on the table, each with name, non_unique, index_type, column_names, cardinality, and expression (the indexed expression, present only for a functional index). | Any Slice | - |
 | mysql.table.foreign_keys | The foreign keys defined on the table, each with name, column_names, referenced_schema, referenced_table_name, referenced_column_names, update_rule, and delete_rule. | Any Slice | - |
+| mysql.table.partitions | The partitions defined on the table, if any, each with name, partition_method, partition_expression, row_count, size, and its subpartitions if subpartitioned. | Any Slice | - |
 | mysql.table.row_count | Row count, an estimate derived from InnoDB's internal statistics rather than a live count, except for MyISAM tables where it is exact. | Any Int | - |
 | mysql.table.size.total_bytes | Total size in bytes of the table, data plus indexes. | Any Int | - |
 | mysql.table.size.data_bytes | Size in bytes of the table's own data, excluding indexes. | Any Int | - |

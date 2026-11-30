@@ -12,8 +12,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	// registers the mysql driver for TestFetchDBVersionTimeout
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	version "github.com/hashicorp/go-version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -861,6 +860,140 @@ func TestDBVersionHelperMethods(t *testing.T) {
 // SUM_TIMER_ columns in DELETE, FETCH, INSERT, UPDATE order. Previously they were listed as
 // FETCH, INSERT, UPDATE, DELETE, so every mysql.index.io.wait.* datapoint was reported under the
 // wrong operation attribute.
+// MySQL <8.0.24 silently returns an empty VIEW_DEFINITION for any user other than the
+// view's original definer, even with SHOW VIEW granted. getViewMetadata must fall back to
+// SHOW CREATE VIEW for a view whose VIEW_DEFINITION came back empty, on an affected server.
+func TestGetViewMetadataFallsBackToShowCreateViewWhenDefinitionHidden(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).AddRow("testdb", "hidden_view", "", false, "[]"))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`hidden_view`")).
+		WillReturnRows(sqlmock.NewRows([]string{"View", "Create View", "character_set_client", "collation_connection"}).
+			AddRow("hidden_view", "CREATE VIEW `hidden_view` AS select `id` from `t`", "utf8mb4", "utf8mb4_general_ci"))
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: version.Must(version.NewVersion("8.0.20"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, got, 1)
+	assert.Equal(t, "select `id` from `t`", got[0].definition)
+}
+
+// MariaDB never has the hidden-definition bug -- VIEW_DEFINITION is always correct there,
+// so no SHOW CREATE VIEW fallback must ever be attempted, even for an empty definition.
+func TestGetViewMetadataNeverFallsBackOnMariaDB(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).AddRow("testdb", "empty_view", "", false, "[]"))
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMariaDB, version: version.Must(version.NewVersion("10.11.0"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "no SHOW CREATE VIEW query must be issued on MariaDB")
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].definition)
+}
+
+// Once SHOW VIEW is denied for one view, the fallback must stop trying for the rest of the
+// database's views rather than retry a doomed SHOW CREATE VIEW per view.
+func TestGetViewMetadataStopsFallbackOnceShowViewDenied(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).
+			AddRow("testdb", "view_one", "", false, "[]").
+			AddRow("testdb", "view_two", "", false, "[]"))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`view_one`")).
+		WillReturnError(&mysql.MySQLError{Number: 1142, Message: "SHOW VIEW command denied"})
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: version.Must(version.NewVersion("8.0.20"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "SHOW CREATE VIEW must not be attempted again for view_two once denied for view_one")
+	require.Len(t, got, 2)
+	assert.Empty(t, got[0].definition)
+	assert.Empty(t, got[1].definition)
+}
+
+// A view or schema name containing a backtick must be safely quoted (doubled) in the
+// SHOW CREATE VIEW fallback, which has no bind-parameter support for identifiers -- an
+// unescaped backtick could otherwise break out of the quoted identifier.
+func TestGetViewMetadataEscapesBacktickInIdentifier(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).AddRow("testdb", "odd`name", "", false, "[]"))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`odd``name`")).
+		WillReturnRows(sqlmock.NewRows([]string{"View", "Create View", "character_set_client", "collation_connection"}).
+			AddRow("odd`name", "CREATE VIEW `odd``name` AS select 1", "utf8mb4", "utf8mb4_general_ci"))
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: version.Must(version.NewVersion("8.0.20"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, got, 1)
+	assert.Equal(t, "select 1", got[0].definition)
+}
+
+// MySQL 8.0.24+ fixed the hidden-definition bug; the fallback must not even be attempted,
+// since VIEW_DEFINITION is already correct and an empty definition there is a real empty
+// view definition -- not evidence the bug is in play.
+func TestGetViewMetadataNoFallbackAtFixedVersion(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).AddRow("testdb", "fixed_view", "", false, "[]"))
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: version.Must(version.NewVersion("8.0.24"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "no SHOW CREATE VIEW query must be issued on MySQL 8.0.24+")
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].definition)
+}
+
+// A view that already has a non-empty VIEW_DEFINITION must never trigger the fallback,
+// even on an affected server -- the fallback only exists for the empty-definition case.
+func TestGetViewMetadataNoFallbackWhenDefinitionAlreadyPresent(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta("information_schema.VIEWS")).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "(v.IS_UPDATABLE = 'YES')", "columns",
+		}).AddRow("testdb", "visible_view", "select 1", false, "[]"))
+
+	c := &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: version.Must(version.NewVersion("8.0.20"))}}
+	got, err := c.getViewMetadata(100)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "no SHOW CREATE VIEW query must be issued when VIEW_DEFINITION is already non-empty")
+	require.Len(t, got, 1)
+	assert.Equal(t, "select 1", got[0].definition)
+}
+
 func TestIndexIoWaitsQueryColumnOrder(t *testing.T) {
 	for _, prefix := range []string{"COUNT_", "SUM_TIMER_"} {
 		del := strings.Index(indexIoWaitsQuery, prefix+"DELETE")

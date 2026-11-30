@@ -142,7 +142,7 @@ func TestLogsBuilder(t *testing.T) {
 			lb.RecordDbServerQuerySampleEvent(ctx, timestamp, AttributeDbSystemNameMysql, 23, "user.name-val", "db.namespace-val", "mysql.threads.processlist_command-val", "mysql.threads.processlist_state-val", "db.query.text-val", "mysql.events_statements_current.digest-val", "mysql.query_plan-val", "mysql.query_plan.hash-val", 14, "mysql.wait_event.type-val", "mysql.wait_event.name-val", "mysql.wait_type-val", "mysql.session.status-val", 16, 42.100000, 37.100000, "client.address-val", 11, "network.peer.address-val", 17, "mysql.client.name-val", 28, "mysql.blocking.blocker.details-val")
 
 			allEventsCount++
-			lb.RecordDbServerTableMetadataEvent(ctx, timestamp, AttributeDbSystemNameMysql, "db.namespace-val", "table_name-val", "mysql.table.engine-val", "mysql.table.row_format-val", "mysql.table.create_time-val", []any{"mysql.table.columns-item1", "mysql.table.columns-item2"}, []any{"mysql.table.indexes-item1", "mysql.table.indexes-item2"}, []any{"mysql.table.foreign_keys-item1", "mysql.table.foreign_keys-item2"}, 21, 28, 27, 28)
+			lb.RecordDbServerTableMetadataEvent(ctx, timestamp, AttributeDbSystemNameMysql, "db.namespace-val", "table_name-val", "mysql.table.engine-val", "mysql.table.row_format-val", "mysql.table.create_time-val", []any{"mysql.table.columns-item1", "mysql.table.columns-item2"}, []any{"mysql.table.indexes-item1", "mysql.table.indexes-item2"}, []any{"mysql.table.foreign_keys-item1", "mysql.table.foreign_keys-item2"}, []any{"mysql.table.partitions-item1", "mysql.table.partitions-item2"}, 21, 28, 27, 28)
 
 			allEventsCount++
 			lb.RecordDbServerTopQueryEvent(ctx, timestamp, AttributeDbSystemNameMysql, "db.namespace-val", "db.query.text-val", "mysql.query_plan-val", "mysql.query_plan.hash-val", "mysql.events_statements_summary_by_digest.digest-val", 52, 56.100000, 55, 55)
@@ -319,6 +319,9 @@ func TestLogsBuilder(t *testing.T) {
 					attrVal, ok = lr.Attributes().Get("mysql.table.foreign_keys")
 					assert.True(t, ok)
 					assert.Equal(t, []any{"mysql.table.foreign_keys-item1", "mysql.table.foreign_keys-item2"}, attrVal.Slice().AsRaw())
+					attrVal, ok = lr.Attributes().Get("mysql.table.partitions")
+					assert.True(t, ok)
+					assert.Equal(t, []any{"mysql.table.partitions-item1", "mysql.table.partitions-item2"}, attrVal.Slice().AsRaw())
 					attrVal, ok = lr.Attributes().Get("mysql.table.row_count")
 					assert.True(t, ok)
 					assert.EqualValues(t, 21, attrVal.Int())
