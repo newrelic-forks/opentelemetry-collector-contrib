@@ -2556,22 +2556,57 @@ func parseOracleMetadataForeignKeys(raw string) ([]any, error) {
 	return result, nil
 }
 
+// oracleMetadataPartition mirrors one element of the JSON_ARRAYAGG partitions array.
+// table_metadata reports a partitioned table's partitioning scheme as a single summary
+// entry (type, subpartitioning type, partition count, key columns), not one entry per
+// partition -- Oracle's DBA_TAB_PARTITIONS has per-partition detail, but that level of
+// granularity isn't surfaced here.
+type oracleMetadataPartition struct {
+	PartitioningType    string `json:"partitioning_type"`
+	SubpartitioningType string `json:"subpartitioning_type"`
+	PartitionCount      int64  `json:"partition_count"`
+	PartitionKeyColumns string `json:"partition_key_columns"`
+}
+
+func parseOracleMetadataPartitions(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var partitions []oracleMetadataPartition
+	if err := json.Unmarshal([]byte(raw), &partitions); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(partitions))
+	for i := range partitions {
+		p := &partitions[i]
+		result = append(result, map[string]any{
+			"partitioning_type":     p.PartitioningType,
+			"subpartitioning_type":  p.SubpartitioningType,
+			"partition_count":       p.PartitionCount,
+			"partition_key_columns": p.PartitionKeyColumns,
+		})
+	}
+	return result, nil
+}
+
 // collectTableMetadata collects db.server.table_metadata: a full structural and size
 // inventory of every table, refreshed on its own slower interval since structure
 // changes rarely.
 func (s *oracleScraper) collectTableMetadata(ctx context.Context, logs plog.Logs, collectionTime time.Time) error {
 	const (
-		schemaNameCol  = "SCHEMA_NAME"
-		tableNameCol   = "TABLE_NAME"
-		dbNamespaceCol = "DB_NAMESPACE"
-		rowCountCol    = "ROW_COUNT"
-		columnsCol     = "COLUMNS_JSON"
-		indexesCol     = "INDEXES_JSON"
-		foreignKeysCol = "FOREIGN_KEYS_JSON"
-		tableBytesCol  = "TABLE_BYTES"
-		indexBytesCol  = "INDEX_BYTES"
-		lobBytesCol    = "LOB_BYTES"
-		totalBytesCol  = "TOTAL_BYTES"
+		schemaNameCol         = "SCHEMA_NAME"
+		tableNameCol          = "TABLE_NAME"
+		dbNamespaceCol        = "DB_NAMESPACE"
+		rowCountCol           = "ROW_COUNT"
+		columnsCol            = "COLUMNS_JSON"
+		indexesCol            = "INDEXES_JSON"
+		foreignKeysCol        = "FOREIGN_KEYS_JSON"
+		partitionsCol         = "PARTITIONS_JSON"
+		isMaterializedViewCol = "IS_MATERIALIZED_VIEW"
+		tableBytesCol         = "TABLE_BYTES"
+		indexBytesCol         = "INDEX_BYTES"
+		lobBytesCol           = "LOB_BYTES"
+		totalBytesCol         = "TOTAL_BYTES"
 	)
 
 	client := s.clientProviderFunc(s.db, s.buildTableMetadataSQL(), s.logger)
@@ -2610,6 +2645,12 @@ func (s *oracleScraper) collectTableMetadata(ctx context.Context, logs plog.Logs
 			errs = append(errs, fmt.Errorf("failed to parse %s for table %s.%s: %w", foreignKeysCol, row[schemaNameCol], row[tableNameCol], err))
 			continue
 		}
+		partitions, err := parseOracleMetadataPartitions(row[partitionsCol])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to parse %s for table %s.%s: %w", partitionsCol, row[schemaNameCol], row[tableNameCol], err))
+			continue
+		}
+		isMaterializedView := row[isMaterializedViewCol] == "Y"
 
 		size := []any{
 			map[string]any{"kind": "table", "bytes": tableBytes},
@@ -2627,7 +2668,9 @@ func (s *oracleScraper) collectTableMetadata(ctx context.Context, logs plog.Logs
 			row[tableNameCol],
 			columns,
 			indexes,
+			isMaterializedView,
 			foreignKeys,
+			partitions,
 			rowCount,
 			size,
 		)

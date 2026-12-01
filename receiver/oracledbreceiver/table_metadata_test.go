@@ -64,10 +64,12 @@ func tableMetadataRow(overrides map[string]string) metricRow {
 		"INDEXES_JSON": `[{"name":"SYS_C008748","index_type":"NORMAL","uniqueness":"UNIQUE","column_names":"ID"}]`,
 		"FOREIGN_KEYS_JSON": `[{"name":"SYS_C008749","column_names":"USER_ID","referenced_schema":"TESTAPP",` +
 			`"referenced_table_name":"USERS","referenced_column_names":"ID","delete_rule":"NO ACTION"}]`,
-		"TABLE_BYTES": "24117248",
-		"INDEX_BYTES": "58700000",
-		"LOB_BYTES":   "0",
-		"TOTAL_BYTES": "82817248",
+		"TABLE_BYTES":          "24117248",
+		"INDEX_BYTES":          "58700000",
+		"LOB_BYTES":            "0",
+		"TOTAL_BYTES":          "82817248",
+		"PARTITIONS_JSON":      "[]",
+		"IS_MATERIALIZED_VIEW": "N",
 	}
 	maps.Copy(row, overrides)
 	return row
@@ -109,6 +111,73 @@ func TestScrapeTableMetadata(t *testing.T) {
 	size, ok := record.Attributes().Get("oracledb.table.size")
 	require.True(t, ok)
 	require.Equal(t, 4, size.Slice().Len())
+
+	partitions, ok := record.Attributes().Get("oracledb.table.partitions")
+	require.True(t, ok)
+	assert.Equal(t, 0, partitions.Slice().Len(), "an unpartitioned table reports an empty partitions list, not an omitted attribute")
+
+	isMV, ok := record.Attributes().Get("oracledb.table.is_materialized_view")
+	require.True(t, ok)
+	assert.False(t, isMV.Bool(), "an ordinary table must not be reported as a materialized view")
+}
+
+// A materialized view's backing segment is a real row in DBA_TABLES -- Oracle
+// implements materialized views as a table plus a refresh mechanism -- so without
+// this flag it would be indistinguishable from an ordinary base table.
+func TestScrapeTableMetadataFlagsMaterializedViews(t *testing.T) {
+	rows := []metricRow{tableMetadataRow(map[string]string{
+		"TABLE_NAME":           "SALES_SUMMARY_MV",
+		"IS_MATERIALIZED_VIEW": "Y",
+	})}
+	s := newTableMetadataScraper(t, staticRowsFn(rows))
+	s.logsBuilderConfig.Events.DbServerViewMetadata.Enabled = false
+
+	logs, err := s.scrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	isMV, ok := record.Attributes().Get("oracledb.table.is_materialized_view")
+	require.True(t, ok)
+	assert.True(t, isMV.Bool())
+}
+
+// A partitioned table reports its partitioning scheme as a single summary entry:
+// Oracle's DBA_PART_TABLES/DBA_TAB_PARTITIONS model partition detail per-partition,
+// but table_metadata surfaces only the partitioning strategy, matching the
+// summary-level granularity already used elsewhere for partitioned tables.
+func TestScrapeTableMetadataReportsPartitioningScheme(t *testing.T) {
+	rows := []metricRow{tableMetadataRow(map[string]string{
+		"TABLE_NAME": "SALES_LOG",
+		"PARTITIONS_JSON": `[{"partitioning_type":"RANGE","subpartitioning_type":"NONE",` +
+			`"partition_count":3,"partition_key_columns":"SALE_DATE"}]`,
+	})}
+	s := newTableMetadataScraper(t, staticRowsFn(rows))
+	s.logsBuilderConfig.Events.DbServerViewMetadata.Enabled = false
+
+	logs, err := s.scrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	partitions, ok := record.Attributes().Get("oracledb.table.partitions")
+	require.True(t, ok)
+	require.Equal(t, 1, partitions.Slice().Len())
+
+	entry := partitions.Slice().At(0).Map()
+	partitioningType, ok := entry.Get("partitioning_type")
+	require.True(t, ok)
+	assert.Equal(t, "RANGE", partitioningType.Str())
+
+	subpartitioningType, ok := entry.Get("subpartitioning_type")
+	require.True(t, ok)
+	assert.Equal(t, "NONE", subpartitioningType.Str())
+
+	partitionCount, ok := entry.Get("partition_count")
+	require.True(t, ok)
+	assert.Equal(t, int64(3), partitionCount.Int())
+
+	keyColumns, ok := entry.Get("partition_key_columns")
+	require.True(t, ok)
+	assert.Equal(t, "SALE_DATE", keyColumns.Str())
 }
 
 // A table with no indexes or foreign keys has the query's COALESCE turn SQL NULL into

@@ -1790,7 +1790,7 @@ Per-session wait event statistics from v$session_event.
 
 ### db.server.table_metadata
 
-Structural inventory and size of a table, including its columns, indexes, foreign keys, and row count. Collected on its own, slower interval since structure changes rarely.
+Structural inventory and size of a table, including its columns, indexes, foreign keys, partitioning scheme, materialized-view classification, and row count. Collected on its own, slower interval since structure changes rarely.
 
 #### Attributes
 
@@ -1802,7 +1802,9 @@ Structural inventory and size of a table, including its columns, indexes, foreig
 | oracledb.table.name | The name of the table or view. | Any Str | - |
 | oracledb.table.columns | The columns defined on the table, each with name, data_type, data_length, nullable, and default. | Any Slice | - |
 | oracledb.table.indexes | The indexes defined on the table, each with name, index_type, uniqueness, and column_names. | Any Slice | - |
+| oracledb.table.is_materialized_view | Whether this table's backing segment is a materialized view rather than an ordinary base table. | Any Bool | - |
 | oracledb.table.foreign_keys | The foreign keys defined on the table, each with name, column_names, referenced_schema, referenced_table_name, referenced_column_names, and delete_rule. | Any Slice | - |
+| oracledb.table.partitions | The partitioning scheme of the table, if partitioned, as a single summary entry with partitioning_type, subpartitioning_type, partition_count, and partition_key_columns. Empty for an unpartitioned table. | Any Slice | - |
 | oracledb.table.row_count | Estimated row count, refreshed by optimizer statistics collection rather than a live count. | Any Int | - |
 | oracledb.table.size | Table size broken out by kind (table, index, lob, total), each with a kind and bytes value. | Any Slice | - |
 

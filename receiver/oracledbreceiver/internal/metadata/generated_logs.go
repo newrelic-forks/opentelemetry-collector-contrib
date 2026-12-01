@@ -182,7 +182,7 @@ type eventDbServerTableMetadata struct {
 	config EventConfig         // event config provided by user.
 }
 
-func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, oracledbTableSchemaNameAttributeValue string, oracledbTableNameAttributeValue string, oracledbTableColumnsAttributeValue []any, oracledbTableIndexesAttributeValue []any, oracledbTableForeignKeysAttributeValue []any, oracledbTableRowCountAttributeValue int64, oracledbTableSizeAttributeValue []any) {
+func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, oracledbTableSchemaNameAttributeValue string, oracledbTableNameAttributeValue string, oracledbTableColumnsAttributeValue []any, oracledbTableIndexesAttributeValue []any, oracledbTableIsMaterializedViewAttributeValue bool, oracledbTableForeignKeysAttributeValue []any, oracledbTablePartitionsAttributeValue []any, oracledbTableRowCountAttributeValue int64, oracledbTableSizeAttributeValue []any) {
 	if !e.config.Enabled {
 		return
 	}
@@ -200,7 +200,9 @@ func (e *eventDbServerTableMetadata) recordEvent(ctx context.Context, timestamp 
 	dp.Attributes().PutStr("oracledb.table.name", oracledbTableNameAttributeValue)
 	dp.Attributes().PutEmptySlice("oracledb.table.columns").FromRaw(oracledbTableColumnsAttributeValue)
 	dp.Attributes().PutEmptySlice("oracledb.table.indexes").FromRaw(oracledbTableIndexesAttributeValue)
+	dp.Attributes().PutBool("oracledb.table.is_materialized_view", oracledbTableIsMaterializedViewAttributeValue)
 	dp.Attributes().PutEmptySlice("oracledb.table.foreign_keys").FromRaw(oracledbTableForeignKeysAttributeValue)
+	dp.Attributes().PutEmptySlice("oracledb.table.partitions").FromRaw(oracledbTablePartitionsAttributeValue)
 	dp.Attributes().PutInt("oracledb.table.row_count", oracledbTableRowCountAttributeValue)
 	dp.Attributes().PutEmptySlice("oracledb.table.size").FromRaw(oracledbTableSizeAttributeValue)
 
@@ -598,8 +600,8 @@ func (lb *LogsBuilder) RecordDbServerSessionWaitSampleEvent(ctx context.Context,
 }
 
 // RecordDbServerTableMetadataEvent adds a log record of db.server.table_metadata event.
-func (lb *LogsBuilder) RecordDbServerTableMetadataEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, oracledbTableSchemaNameAttributeValue string, oracledbTableNameAttributeValue string, oracledbTableColumnsAttributeValue []any, oracledbTableIndexesAttributeValue []any, oracledbTableForeignKeysAttributeValue []any, oracledbTableRowCountAttributeValue int64, oracledbTableSizeAttributeValue []any) {
-	lb.eventDbServerTableMetadata.recordEvent(ctx, timestamp, dbSystemNameAttributeValue, dbNamespaceAttributeValue, oracledbTableSchemaNameAttributeValue, oracledbTableNameAttributeValue, oracledbTableColumnsAttributeValue, oracledbTableIndexesAttributeValue, oracledbTableForeignKeysAttributeValue, oracledbTableRowCountAttributeValue, oracledbTableSizeAttributeValue)
+func (lb *LogsBuilder) RecordDbServerTableMetadataEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, oracledbTableSchemaNameAttributeValue string, oracledbTableNameAttributeValue string, oracledbTableColumnsAttributeValue []any, oracledbTableIndexesAttributeValue []any, oracledbTableIsMaterializedViewAttributeValue bool, oracledbTableForeignKeysAttributeValue []any, oracledbTablePartitionsAttributeValue []any, oracledbTableRowCountAttributeValue int64, oracledbTableSizeAttributeValue []any) {
+	lb.eventDbServerTableMetadata.recordEvent(ctx, timestamp, dbSystemNameAttributeValue, dbNamespaceAttributeValue, oracledbTableSchemaNameAttributeValue, oracledbTableNameAttributeValue, oracledbTableColumnsAttributeValue, oracledbTableIndexesAttributeValue, oracledbTableIsMaterializedViewAttributeValue, oracledbTableForeignKeysAttributeValue, oracledbTablePartitionsAttributeValue, oracledbTableRowCountAttributeValue, oracledbTableSizeAttributeValue)
 }
 
 // RecordDbServerTopProcedureEvent adds a log record of db.server.top_procedure event.

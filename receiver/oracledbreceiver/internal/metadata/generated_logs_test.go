@@ -149,7 +149,7 @@ func TestLogsBuilder(t *testing.T) {
 			lb.RecordDbServerSessionWaitSampleEvent(ctx, timestamp, "db.system.name-val", "oracledb.sid-val", "oracledb.serial-val", "oracledb.event-val", "oracledb.wait_class-val", 19, 22, 22.100000, "db.namespace-val")
 
 			allEventsCount++
-			lb.RecordDbServerTableMetadataEvent(ctx, timestamp, "db.system.name-val", "db.namespace-val", "oracledb.table.schema.name-val", "oracledb.table.name-val", []any{"oracledb.table.columns-item1", "oracledb.table.columns-item2"}, []any{"oracledb.table.indexes-item1", "oracledb.table.indexes-item2"}, []any{"oracledb.table.foreign_keys-item1", "oracledb.table.foreign_keys-item2"}, 24, []any{"oracledb.table.size-item1", "oracledb.table.size-item2"})
+			lb.RecordDbServerTableMetadataEvent(ctx, timestamp, "db.system.name-val", "db.namespace-val", "oracledb.table.schema.name-val", "oracledb.table.name-val", []any{"oracledb.table.columns-item1", "oracledb.table.columns-item2"}, []any{"oracledb.table.indexes-item1", "oracledb.table.indexes-item2"}, false, []any{"oracledb.table.foreign_keys-item1", "oracledb.table.foreign_keys-item2"}, []any{"oracledb.table.partitions-item1", "oracledb.table.partitions-item2"}, 24, []any{"oracledb.table.size-item1", "oracledb.table.size-item2"})
 
 			allEventsCount++
 			lb.RecordDbServerTopProcedureEvent(ctx, timestamp, "db.system.name-val", "db.namespace-val", "db.server.name-val", "oracle.db.service-val", 21, "oracledb.procedure_name-val", "oracledb.procedure_type-val", "oracledb.procedure.schema.name-val", 34, 17.100000, 21.100000, 20, 19, 22, 23, 28, 29, "oracledb.procedure.first_load_time-val", "oracledb.procedure.last_active_time-val")
@@ -418,9 +418,15 @@ func TestLogsBuilder(t *testing.T) {
 					attrVal, ok = lr.Attributes().Get("oracledb.table.indexes")
 					assert.True(t, ok)
 					assert.Equal(t, []any{"oracledb.table.indexes-item1", "oracledb.table.indexes-item2"}, attrVal.Slice().AsRaw())
+					attrVal, ok = lr.Attributes().Get("oracledb.table.is_materialized_view")
+					assert.True(t, ok)
+					assert.False(t, attrVal.Bool())
 					attrVal, ok = lr.Attributes().Get("oracledb.table.foreign_keys")
 					assert.True(t, ok)
 					assert.Equal(t, []any{"oracledb.table.foreign_keys-item1", "oracledb.table.foreign_keys-item2"}, attrVal.Slice().AsRaw())
+					attrVal, ok = lr.Attributes().Get("oracledb.table.partitions")
+					assert.True(t, ok)
+					assert.Equal(t, []any{"oracledb.table.partitions-item1", "oracledb.table.partitions-item2"}, attrVal.Slice().AsRaw())
 					attrVal, ok = lr.Attributes().Get("oracledb.table.row_count")
 					assert.True(t, ok)
 					assert.EqualValues(t, 24, attrVal.Int())

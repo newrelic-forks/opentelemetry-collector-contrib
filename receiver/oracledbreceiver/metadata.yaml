@@ -371,9 +371,15 @@ attributes:
   oracledb.table.indexes:
     description: The indexes defined on the table, each with name, index_type, uniqueness, and column_names.
     type: slice
+  oracledb.table.is_materialized_view:
+    description: Whether this table's backing segment is a materialized view rather than an ordinary base table.
+    type: bool
   oracledb.table.name:
     description: The name of the table or view.
     type: string
+  oracledb.table.partitions:
+    description: The partitioning scheme of the table, if partitioned, as a single summary entry with partitioning_type, subpartitioning_type, partition_count, and partition_key_columns. Empty for an unpartitioned table.
+    type: slice
   oracledb.table.row_count:
     description: Estimated row count, refreshed by optimizer statistics collection rather than a live count.
     type: int
@@ -507,7 +513,7 @@ events:
 
   db.server.table_metadata:
     enabled: false
-    description: Structural inventory and size of a table, including its columns, indexes, foreign keys, and row count. Collected on its own, slower interval since structure changes rarely.
+    description: Structural inventory and size of a table, including its columns, indexes, foreign keys, partitioning scheme, materialized-view classification, and row count. Collected on its own, slower interval since structure changes rarely.
     attributes:
       - db.system.name
       - db.namespace
@@ -515,7 +521,9 @@ events:
       - oracledb.table.name
       - oracledb.table.columns
       - oracledb.table.indexes
+      - oracledb.table.is_materialized_view
       - oracledb.table.foreign_keys
+      - oracledb.table.partitions
       - oracledb.table.row_count
       - oracledb.table.size
 
