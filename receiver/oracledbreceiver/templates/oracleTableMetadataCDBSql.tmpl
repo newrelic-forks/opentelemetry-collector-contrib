@@ -6,8 +6,7 @@ WITH columns_agg AS (
                 'name' VALUE c.COLUMN_NAME,
                 'data_type' VALUE c.DATA_TYPE,
                 'data_length' VALUE c.DATA_LENGTH,
-                'nullable' VALUE c.NULLABLE,
-                'default' VALUE c.DATA_DEFAULT
+                'nullable' VALUE c.NULLABLE
             ) ORDER BY c.COLUMN_ID
         ) AS COLUMNS_JSON
     FROM CDB_TAB_COLUMNS c
@@ -21,7 +20,7 @@ indexes_agg AS (
                 'name' VALUE idx.INDEX_NAME,
                 'index_type' VALUE idx.INDEX_TYPE,
                 'uniqueness' VALUE idx.UNIQUENESS,
-                'column_names' VALUE idx.COLUMN_NAMES
+                'column_names' VALUE i.COLUMN_NAMES
             )
         ) AS INDEXES_JSON
     FROM (

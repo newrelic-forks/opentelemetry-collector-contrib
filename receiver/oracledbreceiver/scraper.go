@@ -2457,13 +2457,16 @@ func (s *oracleScraper) collectProcedureMetrics(ctx context.Context, logs plog.L
 }
 
 // oracleMetadataColumn mirrors one element of the JSON_ARRAYAGG columns array produced by
-// the table/view metadata queries.
+// the table/view metadata queries. There is no default field: DBA_TAB_COLUMNS.DATA_DEFAULT
+// is Oracle's legacy LONG type, which JSON_OBJECT cannot serialize (ORA-40654) and which
+// cannot be cast, converted, or passed to a function in plain SQL (ORA-00932/ORA-00997) --
+// only a PL/SQL variable assignment can read a LONG, which JSON_OBJECT-based aggregation
+// cannot use.
 type oracleMetadataColumn struct {
 	Name       string `json:"name"`
 	DataType   string `json:"data_type"`
 	DataLength int64  `json:"data_length"`
 	Nullable   string `json:"nullable"`
-	Default    string `json:"default"`
 }
 
 // parseOracleMetadataColumns decodes a JSON_ARRAYAGG columns value. The query's own
@@ -2485,9 +2488,6 @@ func parseOracleMetadataColumns(raw string) ([]any, error) {
 			"data_type":   col.DataType,
 			"data_length": col.DataLength,
 			"nullable":    col.Nullable == "Y",
-		}
-		if col.Default != "" {
-			entry["default"] = col.Default
 		}
 		result = append(result, entry)
 	}

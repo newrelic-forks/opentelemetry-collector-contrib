@@ -1800,7 +1800,7 @@ Structural inventory and size of a table, including its columns, indexes, foreig
 | db.namespace | The database name. | Any Str | - |
 | oracledb.table.schema.name | The schema (owner) of the table or view. | Any Str | - |
 | oracledb.table.name | The name of the table or view. | Any Str | - |
-| oracledb.table.columns | The columns defined on the table, each with name, data_type, data_length, nullable, and default. | Any Slice | - |
+| oracledb.table.columns | The columns defined on the table, each with name, data_type, data_length, and nullable. | Any Slice | - |
 | oracledb.table.indexes | The indexes defined on the table, each with name, index_type, uniqueness, and column_names. | Any Slice | - |
 | oracledb.table.is_materialized_view | Whether this table's backing segment is a materialized view rather than an ordinary base table. | Any Bool | - |
 | oracledb.table.foreign_keys | The foreign keys defined on the table, each with name, column_names, referenced_schema, referenced_table_name, referenced_column_names, and delete_rule. | Any Slice | - |
@@ -1891,7 +1891,7 @@ Structural inventory of a view, including its columns and SQL definition. Off by
 | db.namespace | The database name. | Any Str | - |
 | oracledb.table.schema.name | The schema (owner) of the table or view. | Any Str | - |
 | oracledb.table.name | The name of the table or view. | Any Str | - |
-| oracledb.table.columns | The columns defined on the table, each with name, data_type, data_length, nullable, and default. | Any Slice | - |
+| oracledb.table.columns | The columns defined on the table, each with name, data_type, data_length, and nullable. | Any Slice | - |
 | oracledb.view.definition | The view's defining SELECT statement. | Any Str | - |
 
 ## Resource Attributes

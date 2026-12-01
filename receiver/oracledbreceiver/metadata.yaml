@@ -363,7 +363,7 @@ attributes:
     type: string
   # Table and view metadata
   oracledb.table.columns:
-    description: The columns defined on the table, each with name, data_type, data_length, nullable, and default.
+    description: The columns defined on the table, each with name, data_type, data_length, and nullable.
     type: slice
   oracledb.table.foreign_keys:
     description: The foreign keys defined on the table, each with name, column_names, referenced_schema, referenced_table_name, referenced_column_names, and delete_rule.

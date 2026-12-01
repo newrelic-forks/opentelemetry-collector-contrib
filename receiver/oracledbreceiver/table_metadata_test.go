@@ -59,8 +59,8 @@ func tableMetadataRow(overrides map[string]string) metricRow {
 		"TABLE_NAME":   "ORDERS",
 		"DB_NAMESPACE": "ORCLPDB1",
 		"ROW_COUNT":    "417628",
-		"COLUMNS_JSON": `[{"name":"ID","data_type":"NUMBER","data_length":22,"nullable":"N","default":""},` +
-			`{"name":"USER_ID","data_type":"NUMBER","data_length":22,"nullable":"N","default":""}]`,
+		"COLUMNS_JSON": `[{"name":"ID","data_type":"NUMBER","data_length":22,"nullable":"N"},` +
+			`{"name":"USER_ID","data_type":"NUMBER","data_length":22,"nullable":"N"}]`,
 		"INDEXES_JSON": `[{"name":"SYS_C008748","index_type":"NORMAL","uniqueness":"UNIQUE","column_names":"ID"}]`,
 		"FOREIGN_KEYS_JSON": `[{"name":"SYS_C008749","column_names":"USER_ID","referenced_schema":"TESTAPP",` +
 			`"referenced_table_name":"USERS","referenced_column_names":"ID","delete_rule":"NO ACTION"}]`,
@@ -96,6 +96,8 @@ func TestScrapeTableMetadata(t *testing.T) {
 	columns, ok := record.Attributes().Get("oracledb.table.columns")
 	require.True(t, ok)
 	assert.Equal(t, 2, columns.Slice().Len())
+	_, hasDefault := columns.Slice().At(0).Map().Get("default")
+	assert.False(t, hasDefault, "default is omitted: DBA_TAB_COLUMNS.DATA_DEFAULT is Oracle's LONG type, which JSON_OBJECT cannot serialize (ORA-40654)")
 
 	indexes, ok := record.Attributes().Get("oracledb.table.indexes")
 	require.True(t, ok)
@@ -221,7 +223,7 @@ func tableViewMetadataRow(overrides map[string]string) metricRow {
 		"SCHEMA_NAME":  "TESTAPP",
 		"VIEW_NAME":    "CUSTOMER_ORDER_SUMMARY",
 		"DB_NAMESPACE": "ORCLPDB1",
-		"COLUMNS_JSON": `[{"name":"USER_ID","data_type":"NUMBER","data_length":22,"nullable":"N","default":""}]`,
+		"COLUMNS_JSON": `[{"name":"USER_ID","data_type":"NUMBER","data_length":22,"nullable":"N"}]`,
 		"DEFINITION":   "SELECT user_id FROM orders",
 	}
 	maps.Copy(row, overrides)
