@@ -24,6 +24,7 @@
     '') AS statement_text,
   -- A statement after offset 0 returns its own text, the head of the batch where the comment tags are, and the
   -- characters right before it. Its offsets are relative to that text. A statement at offset 0 keeps the whole text.
+  -- Without batch text the offsets are 0, because they describe text that is not returned.
   CASE
     WHEN @collectFullText = 0 THEN N''
     WHEN w.cut = 1
@@ -35,8 +36,8 @@
   -- The characters right before the statement. They show whether a block comment directly precedes it. A start
   -- before position 1 returns only the characters up to the statement.
   CASE WHEN @collectFullText = 1 AND w.cut = 1 THEN ISNULL(SUBSTRING(o.TEXT, (r.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix,
-  CASE WHEN w.cut = 1 THEN 0 ELSE r.statement_start_offset END AS statement_start_offset,
-  ISNULL(CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END, 0) - CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END AS statement_end_offset,
+  CASE WHEN w.cut = 1 OR o.TEXT IS NULL THEN 0 ELSE r.statement_start_offset END AS statement_start_offset,
+  CASE WHEN o.TEXT IS NULL THEN 0 ELSE CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END - CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END END AS statement_end_offset,
   r.blocking_session_id,
   CASE
     WHEN r.blocking_session_id > 0 AND r.wait_time > 0

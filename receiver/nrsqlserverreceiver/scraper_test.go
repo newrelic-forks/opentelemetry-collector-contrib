@@ -1971,13 +1971,13 @@ func TestFullQueryTextOfStatementAfterOffsetZero(t *testing.T) {
 			},
 			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
 		},
-		"a statement directly before the statement": {
+		"a comment and a statement before the statement": {
 			override: map[string]string{
 				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
 				"full_query_text_head":   "/* nr_service_guid=G-1 */ SELECT 1; /* note */ SELECT 2; ",
 				"full_query_text_prefix": "/* note */ SELECT 2; ",
 			},
-			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
 		},
 		"a comment that starts before the characters returned": {
 			override: map[string]string{

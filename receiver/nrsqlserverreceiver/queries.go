@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Direct access to queries is not recommended: The receiver allows filtering based on
@@ -1941,7 +1942,8 @@ func fullQueryTextArgs(collect bool) []any {
 }
 
 // commentSourceText returns the text whose leading block comments hold the comment tags: the head of the batch
-// when the query returned one, otherwise the preamble that precedes the statement.
+// when the query returned one, otherwise the preamble that precedes the statement. The query templates return
+// statement_start_offset 0 for every row, so the preamble branch only serves a text paired with its original offset.
 func commentSourceText(fullText, head string, statementStartOffset int) string {
 	if head != "" {
 		return stripParameterDeclarations(head)
@@ -1954,10 +1956,15 @@ func commentSourceText(fullText, head string, statementStartOffset int) string {
 	return fullText
 }
 
-// withBlockCommentPlaceholder puts the placeholder in front of the obfuscated statement when the text right before
-// the statement ends in a block comment, which obfuscation turns into the placeholder when it reads the whole batch.
+// withBlockCommentPlaceholder puts the placeholder in front of the obfuscated statement when a block comment ends the
+// text right before the statement, which obfuscation turns into the placeholder when it reads the whole batch. It uses
+// the same block comment test as extractCleanText. A prefix cut inside a long comment has the closing */ but no
+// opening /*, and counts as a comment.
 func withBlockCommentPlaceholder(obfuscated, prefix string) string {
-	if strings.HasSuffix(strings.TrimRightFunc(prefix, unicode.IsSpace), "*/") {
+	trimmed := strings.TrimRightFunc(prefix, unicode.IsSpace)
+	cutInsideComment := strings.HasSuffix(trimmed, "*/") && !strings.Contains(trimmed, "/*") &&
+		utf8.RuneCountInString(prefix) >= fullQueryTextPrefixChars
+	if extractLastBlockComment(trimmed) != "" || cutInsideComment {
 		return blockCommentPlaceholder + obfuscated
 	}
 	return obfuscated

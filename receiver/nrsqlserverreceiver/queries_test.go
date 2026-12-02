@@ -273,8 +273,9 @@ func TestQueryTemplatesStatementTextArithmetic(t *testing.T) {
 			"ISNULL(SUBSTRING(o.TEXT, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'')",
 			"LEFT(o.TEXT, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', o.TEXT) ELSE 0 END AS d) AS dl",
 			"ISNULL(SUBSTRING(o.TEXT, (r.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix",
-			"CASE WHEN w.cut = 1 THEN 0 ELSE r.statement_start_offset END AS statement_start_offset",
-			"- CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END AS statement_end_offset",
+			"CASE WHEN w.cut = 1 OR o.TEXT IS NULL THEN 0 ELSE r.statement_start_offset END AS statement_start_offset",
+			"CASE WHEN o.TEXT IS NULL THEN 0 ELSE CASE r.statement_end_offset",
+			"- CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END END AS statement_end_offset",
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -352,8 +353,11 @@ func TestWithBlockCommentPlaceholder(t *testing.T) {
 		"a comment directly before":             {"/* tag */", "? S"},
 		"a comment and a space":                 {"/* tag */ ", "? S"},
 		"a comment and newlines and tabs":       {"/* tag */\r\n\t\n ", "? S"},
-		"only the end of a comment":             {strings.Repeat("p", 200) + " */ ", "? S"},
-		"a comment followed by text":            {"/* tag */ SELECT 1; ", "S"},
+		"the end of a comment, prefix is short": {strings.Repeat("p", 200) + " */ ", "S"},
+		"a prefix cut inside a long comment":    {strings.Repeat("p", fullQueryTextPrefixChars-3) + " */", "? S"},
+		"a line comment containing a close":     {"SELECT 1; -- see */\n", "S"},
+		"a comment and a semicolon":             {"/* tag */; ", "? S"},
+		"a comment followed by text":            {"/* tag */ SELECT 1; ", "? S"},
 		"a comment that is not closed":          {"/* tag ", "S"},
 		"a closed comment and an open one":      {"/* a */ /* b ", "S"},
 		"two comments":                          {"/* a */ /* b */ ", "? S"},
@@ -376,7 +380,7 @@ func TestPlaceholderMatchesWholeBatchOutput(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		preamble string
-		// sameAsWholeBatch is false where the comment is not directly before the statement.
+		// sameAsWholeBatch is false where the last comment is farther than the prefix before the statement.
 		sameAsWholeBatch bool
 	}{
 		"a comment directly before":                {"/* nr_service_guid=A */ ", true},
@@ -392,7 +396,7 @@ func TestPlaceholderMatchesWholeBatchOutput(t *testing.T) {
 		"whitespace up to the limit":               {"/* a */" + strings.Repeat(" ", fullQueryTextPrefixChars-len("*/")), true},
 		"a comment far before the statement":       {"/* a */ SELECT 1; " + strings.Repeat("y", 1024) + " ", false},
 		"whitespace beyond the limit":              {"/* a */" + strings.Repeat(" ", fullQueryTextPrefixChars+1), false},
-		"a comment at the start of a longer batch": {"/* a */ SELECT 1; SELECT 2; ", false},
+		"a comment at the start of a longer batch": {"/* a */ SELECT 1; SELECT 2; ", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			text := tc.preamble + statement + trailing
