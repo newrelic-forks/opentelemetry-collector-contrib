@@ -20,11 +20,28 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/sqlserverreceiver/internal/metadata"
 )
 
+// unboundedAfter is how long a fake query waits for its context to end before it gives
+// up. A missing timeout then fails the test's assertions instead of hanging the suite.
+const unboundedAfter = 5 * time.Second
+
+// awaitDeadline blocks until ctx is done. It returns an error if ctx is still live after
+// unboundedAfter, which means the query was not bounded by its timeout.
+func awaitDeadline(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(unboundedAfter):
+		return errors.New("query was not cancelled by its timeout")
+	}
+}
+
 // blockingRunClient returns rows only after its context is done, the way the driver
 // reports a cancelled query: no error, and whatever was read so far.
 func blockingRunClient() *sampleRunClient {
 	return &sampleRunClient{run: func(ctx context.Context) ([]sqlquery.StringMap, error) {
-		<-ctx.Done()
+		if err := awaitDeadline(ctx); err != nil {
+			return nil, err
+		}
 		return []sqlquery.StringMap{{"session_id": "51"}}, nil
 	}}
 }
@@ -135,6 +152,28 @@ func TestQueryTimeoutCancelsTopQuery(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	cfg.TopQueryCollection.Timeout = 50 * time.Millisecond
 	s := newTimeoutTestScraper(t, getSQLServerQueryTextAndPlanQuery(false), cfg, blockingRunClient())
+
+	logs, err := s.ScrapeLogs(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 0, logs.LogRecordCount())
+}
+
+func TestQueryTimeoutCancelsTopProcedure(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.TopProcedureCollection.Timeout = 50 * time.Millisecond
+	s := newTimeoutTestScraper(t, getSQLServerTopProcedureQuery(), cfg, blockingRunClient())
+
+	logs, err := s.ScrapeLogs(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 0, logs.LogRecordCount())
+}
+
+// The sample client comes from the constructor, so this checks the sample path is wrapped
+// there, not only in the test that wires deadlineClient by hand.
+func TestQueryTimeoutCancelsQuerySample(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.QuerySample.Timeout = 50 * time.Millisecond
+	s := newTimeoutTestScraper(t, getSQLServerQuerySamplesQuery(cfg.QuerySample.needsBatchText()), cfg, blockingRunClient())
 
 	logs, err := s.ScrapeLogs(t.Context())
 	require.ErrorIs(t, err, context.DeadlineExceeded)

@@ -116,7 +116,9 @@ func TestQuerySampleTimeoutCancelsRunAndDropsPartialRows(t *testing.T) {
 	scraper := newQuerySamplePacingScraper(t, time.Minute)
 	scraper.config.QuerySample.Timeout = 50 * time.Millisecond
 	scraper.client = deadlineClient{inner: &sampleRunClient{run: func(ctx context.Context) ([]sqlquery.StringMap, error) {
-		<-ctx.Done()
+		if err := awaitDeadline(ctx); err != nil {
+			return nil, err
+		}
 		return []sqlquery.StringMap{{"session_id": "51"}}, nil
 	}}}
 
