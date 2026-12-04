@@ -158,6 +158,10 @@ type Config struct {
 }
 
 func (cfg *Config) Validate() error {
+	if err := cfg.validateTimeouts(); err != nil {
+		return err
+	}
+
 	err := cfg.validateInstanceAndComputerName()
 	if err != nil {
 		return err
@@ -165,10 +169,6 @@ func (cfg *Config) Validate() error {
 
 	if cfg.TopQueryCollection.LookbackTime < 0 {
 		return errors.New("lookback_time cannot have negative values")
-	}
-
-	if err := cfg.validateTimeouts(); err != nil {
-		return err
 	}
 
 	if cfg.TopQueryCollection.MaxQuerySampleCount > 10000 {
