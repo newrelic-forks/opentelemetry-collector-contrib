@@ -1,0 +1,40 @@
+# Template, not used directly: cmd/nrcollector/render-config.sh fills the
+# versions and appends the replaces. Built by
+# .github/workflows/nr-collector-release.yml on every push to pre-release.
+# Not an official distribution, see cmd/otelcontribcol/builder-config.yaml.
+dist:
+  module: github.com/newrelic-forks/opentelemetry-collector-contrib/cmd/nrcollector
+  name: nrdotcol
+  description: NR database receivers collector build for release validation.
+  version: 0.0.0-prerelease
+  output_path: ./_build/nrcollector
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver ${CORE_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver ${CONTRIB_VERSION}
+  - gomod: github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrmysqlreceiver v0.0.0
+  - gomod: github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nroracledbreceiver v0.0.0
+  - gomod: github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrpostgresqlreceiver v0.0.0
+  - gomod: github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrsqlserverreceiver v0.0.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/mysqlreceiver ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/oracledbreceiver ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/postgresqlreceiver ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/sqlserverreceiver ${CONTRIB_VERSION}
+
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/memorylimiterprocessor ${CORE_VERSION}
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor ${CORE_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourcedetectionprocessor ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/metricstransformprocessor ${CONTRIB_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/cumulativetodeltaprocessor ${CONTRIB_VERSION}
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter ${CORE_VERSION}
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/fileexporter ${CONTRIB_VERSION}
+
+extensions:
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension ${CONTRIB_VERSION}
+
+replaces:
