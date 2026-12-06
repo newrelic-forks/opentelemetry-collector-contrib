@@ -56,6 +56,7 @@ type sqlServerScraperHelper struct {
 	lb                     *metadata.LogsBuilder
 	cache                  *lru.Cache[string, int64]
 	lastExecutionTimestamp time.Time
+	lastSampleEnd          time.Time
 	obfuscator             *obfuscator
 	serviceInstanceID      string
 }
@@ -64,6 +65,37 @@ var (
 	_ scraper.Metrics = (*sqlServerScraperHelper)(nil)
 	_ scraper.Logs    = (*sqlServerScraperHelper)(nil)
 )
+
+// queryContext bounds ctx by timeout. A zero timeout leaves ctx unbounded.
+func queryContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// deadlineClient reports a query that ended because its context was done. The driver
+// stops reading rows at that point without returning an error, so the rows read so far
+// may be incomplete and are dropped.
+type deadlineClient struct {
+	inner sqlquery.DbClient
+}
+
+func (c deadlineClient) QueryRows(ctx context.Context, args ...any) ([]sqlquery.StringMap, error) {
+	rows, err := c.inner.QueryRows(ctx, args...)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("query did not complete: %w", ctxErr)
+	}
+	return rows, err
+}
+
+// withDeadlineCheck wraps every client the scraper creates, so each query reports
+// a context that ended before it completed.
+func withDeadlineCheck(next sqlquery.ClientProviderFunc) sqlquery.ClientProviderFunc {
+	return func(db sqlquery.Db, query string, logger *zap.Logger, telemetry sqlquery.TelemetryConfig) sqlquery.DbClient {
+		return deadlineClient{inner: next(db, query, logger, telemetry)}
+	}
+}
 
 func newSQLServerScraper(id component.ID,
 	query string,
@@ -88,7 +120,7 @@ func newSQLServerScraper(id component.ID,
 		logger:                 params.Logger,
 		telemetry:              telemetry,
 		dbProviderFunc:         dbProviderFunc,
-		clientProviderFunc:     clientProviderFunc,
+		clientProviderFunc:     withDeadlineCheck(clientProviderFunc),
 		mb:                     metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, params),
 		lb:                     metadata.NewLogsBuilder(cfg.LogsBuilderConfig, params),
 		cache:                  cache,
@@ -117,6 +149,9 @@ func (s *sqlServerScraperHelper) Start(context.Context, component.Host) error {
 }
 
 func (s *sqlServerScraperHelper) ScrapeMetrics(ctx context.Context) (pmetric.Metrics, error) {
+	ctx, cancel := queryContext(ctx, s.config.QueryTimeout)
+	defer cancel()
+
 	var err error
 
 	switch s.sqlQuery {
@@ -169,10 +204,21 @@ func (s *sqlServerScraperHelper) ScrapeMetrics(ctx context.Context) (pmetric.Met
 	}
 
 	if err != nil {
+		// Reset the builder so that records from this failed run are not emitted with the next one.
+		_ = s.mb.Emit()
 		return pmetric.Metrics{}, err
 	}
 
 	return s.mb.Emit(), nil
+}
+
+// scrapeQuerySamples runs one query sample under the configured timeout and records
+// when the run ended, so that the next run is paced from that point.
+func (s *sqlServerScraperHelper) scrapeQuerySamples(ctx context.Context) (pcommon.Resource, error) {
+	ctx, cancel := queryContext(ctx, s.config.QuerySample.Timeout)
+	defer cancel()
+	defer func() { s.lastSampleEnd = time.Now() }()
+	return s.recordDatabaseSampleQuery(ctx)
 }
 
 func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, error) {
@@ -185,10 +231,21 @@ func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, err
 			s.logger.Debug("Skipping the collection of top queries because the current time has not yet exceeded the last execution time plus the specified collection interval")
 			return plog.NewLogs(), nil
 		}
-		resources, err = s.recordDatabaseQueryTextAndPlan(ctx)
+		queryCtx, cancel := queryContext(ctx, s.config.TopQueryCollection.Timeout)
+		resources, err = s.recordDatabaseQueryTextAndPlan(queryCtx)
+		cancel()
 	case getSQLServerQuerySamplesQuery():
 		isQuerySample = true
-		resources, err = s.recordDatabaseSampleQuery(ctx)
+		// A run that is slower than the interval leaves a tick waiting, and the loop would
+		// start the next run straight away. Skip such a tick: the next run starts on the
+		// first tick at least a tenth of the interval after the previous run ended. The
+		// margin is small so that a run which finishes just after a tick keeps the
+		// normal cadence instead of waiting for the tick after that.
+		if time.Since(s.lastSampleEnd) < s.config.CollectionInterval/10 {
+			s.logger.Debug("Skipping the collection of query samples because the previous run ended too recently")
+			return plog.NewLogs(), nil
+		}
+		resources, err = s.scrapeQuerySamples(ctx)
 	default:
 		return plog.Logs{}, fmt.Errorf("Attempted to get logs from unsupported query: %s", s.sqlQuery)
 	}

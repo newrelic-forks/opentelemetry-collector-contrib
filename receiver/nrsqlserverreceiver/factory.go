@@ -55,12 +55,15 @@ func createDefaultConfig() component.Config {
 		LogsBuilderConfig:    metadata.DefaultLogsBuilderConfig(),
 		QuerySample: QuerySample{
 			MaxRowsPerQuery: 100,
+			Timeout:         5 * time.Second,
 		},
 		TopQueryCollection: TopQueryCollection{
 			MaxQuerySampleCount: 1000,
 			TopQueryCount:       250,
 			CollectionInterval:  time.Minute,
+			Timeout:             5 * time.Second,
 		},
+		QueryTimeout: time.Minute,
 	}
 }
 
