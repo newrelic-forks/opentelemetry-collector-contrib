@@ -10,17 +10,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrcommon/sqlnormalizer"
 	sqlquery "github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrsqlquery"
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrsqlserverreceiver/internal/metadata"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/receiver/receivertest"
@@ -53,6 +57,7 @@ func configureAllScraperMetricsAndEvents(cfg *Config, enabled bool) {
 	cfg.Metrics.SqlserverDatabaseOperations.Enabled = enabled
 	cfg.Metrics.SqlserverDatabaseTempdbSpace.Enabled = enabled
 	cfg.Metrics.SqlserverDatabaseTempdbVersionStoreSize.Enabled = enabled
+	cfg.Metrics.SqlserverTempdbAllocationWaitersCount.Enabled = enabled
 	cfg.Metrics.SqlserverDeadlockRate.Enabled = enabled
 	cfg.Metrics.SqlserverDiskIo.Enabled = enabled
 	cfg.Metrics.SqlserverDiskOperations.Enabled = enabled
@@ -108,6 +113,7 @@ func configureAllScraperMetricsAndEvents(cfg *Config, enabled bool) {
 
 	cfg.Events.DbServerTopQuery.Enabled = enabled
 	cfg.Events.DbServerQuerySample.Enabled = enabled
+	cfg.Events.DbServerQueryPlan.Enabled = enabled
 	cfg.Metrics.SqlserverCPUCount.Enabled = enabled
 	cfg.Metrics.SqlserverComputerUptime.Enabled = enabled
 	// cfg.TopQueryCollection.Enabled = enabled
@@ -166,6 +172,43 @@ func TestSuccessfulScrape(t *testing.T) {
 		assert.NoError(t, err)
 		defer assert.NoError(t, scraper.Shutdown(t.Context()))
 
+		if scraper.sqlQuery == getSQLServerPerformanceCounterQuery(scraper.config.InstanceName) {
+			scrapeTimes := []time.Time{
+				time.Unix(100, 0),
+				time.Unix(101, 0),
+			}
+			timeCall := 0
+			scraper.now = func() time.Time {
+				now := scrapeTimes[timeCall]
+				timeCall++
+				return now
+			}
+
+			queryCall := 0
+			scraper.client = queryRowsFuncClient{
+				queryRowsFunc: func(context.Context, ...any) ([]sqlquery.StringMap, error) {
+					rows, readErr := readFile("perfCounterQueryData.txt")
+					if readErr != nil {
+						return nil, readErr
+					}
+
+					if queryCall == 0 {
+						for _, row := range rows {
+							if isPerformanceCounterRate(row["counter_type"], row["counter"]) {
+								row["value"] = "0"
+								row["raw_value"] = "0"
+							}
+						}
+					}
+					queryCall++
+					return rows, nil
+				},
+			}
+
+			_, scrapeErr := scraper.ScrapeMetrics(t.Context())
+			assert.NoError(t, scrapeErr)
+		}
+
 		scraper.client = mockClient{
 			instanceName:        scraper.config.InstanceName,
 			SQL:                 scraper.sqlQuery,
@@ -193,6 +236,10 @@ func TestSuccessfulScrape(t *testing.T) {
 			expectedFile = filepath.Join("testdata", "expectedCPUMemory.yaml")
 		case getSQLServerDiskIOQuery(scraper.config.InstanceName):
 			expectedFile = filepath.Join("testdata", "expectedDiskIO.yaml")
+		case getSQLServerTempDBSpaceQuery():
+			expectedFile = filepath.Join("testdata", "expectedTempDB.yaml")
+		case getSQLServerTempDBContentionQuery():
+			expectedFile = filepath.Join("testdata", "expectedTempDBContention.yaml")
 		}
 
 		// Uncomment line below to re-generate expected metrics.
@@ -335,10 +382,20 @@ type mockClient struct {
 	lookbackTime        uint
 	topQueryCount       uint
 	maxRowsPerQuery     uint64
+	// procedureFixtureFile, when set, overrides the fixture returned for the stored
+	// top procedure query.
+	procedureFixtureFile string
 }
 
 type mockInvalidClient struct {
 	mockClient
+}
+
+// mockEmptyResultClient returns no rows for every query, so a scrape records nothing.
+type mockEmptyResultClient struct{}
+
+func (mockEmptyResultClient) QueryRows(context.Context, ...any) ([]sqlquery.StringMap, error) {
+	return nil, nil
 }
 
 type mockMultiStatementProcClient struct {
@@ -442,6 +499,18 @@ func (mc mockClient) QueryRows(context.Context, ...any) ([]sqlquery.StringMap, e
 		queryResults, err = readFile("cpuMemoryQueryData.txt")
 	case getSQLServerDiskIOQuery(mc.instanceName):
 		queryResults, err = readFile("diskIOQueryData.txt")
+	case getSQLServerWorkerThreadsQuery(mc.instanceName):
+		queryResults, err = readFile("workerThreadsQueryData.txt")
+	case getSQLServerTempDBSpaceQuery():
+		queryResults, err = readFile("tempDBQueryData.txt")
+	case getSQLServerTempDBContentionQuery():
+		queryResults, err = readFile("tempDBContentionQueryData.txt")
+	case getSQLServerTopProcedureQuery(mc.instanceName):
+		fixture := "topProcedureQueryData.txt"
+		if mc.procedureFixtureFile != "" {
+			fixture = mc.procedureFixtureFile
+		}
+		queryResults, err = readFile(fixture)
 	default:
 		return nil, errors.New("No valid query found")
 	}
@@ -622,6 +691,200 @@ func TestQueryTextAndPlanQuery(t *testing.T) {
 	errs := plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreTimestamp())
 	assert.Equal(t, "db.server.top_query", actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).EventName())
 	assert.NoError(t, errs)
+}
+
+func TestQueryTextAndPlanQueryDbServerQueryPlanEvent(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Port = 1433
+	cfg.Server = "0.0.0.0"
+	enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+	cfg.Events.DbServerTopQuery.Enabled = true
+	assert.NoError(t, cfg.Validate())
+
+	configureAllScraperMetricsAndEvents(cfg, false)
+	cfg.Events.DbServerTopQuery.Enabled = true
+	cfg.Events.DbServerQueryPlan.Enabled = true
+	cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+
+	scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotNil(t, scrapers)
+
+	scraper := scrapers[0]
+	assert.NotNil(t, scraper.cache)
+
+	const totalElapsedTime = "total_elapsed_time"
+	const rowsReturned = "total_rows"
+	const totalWorkerTime = "total_worker_time"
+	const logicalReads = "total_logical_reads"
+	const logicalWrites = "total_logical_writes"
+	const physicalReads = "total_physical_reads"
+	const executionCount = "execution_count"
+	const totalGrant = "total_grant_kb"
+	const procedureExecutionCount = "procedure_execution_count"
+
+	queryHash := hex.EncodeToString([]byte("0x37849E874171E3F3"))
+	queryPlanHash := hex.EncodeToString([]byte("0xD3112909429A1B50"))
+	procedureID := "0"
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalElapsedTime, 846)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, rowsReturned, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, logicalReads, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, logicalWrites, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, physicalReads, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, executionCount, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalWorkerTime, 845)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalGrant, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, procedureExecutionCount, 0)
+
+	scraper.client = mockClient{
+		instanceName:        scraper.config.InstanceName,
+		SQL:                 scraper.sqlQuery,
+		maxQuerySampleCount: 1000,
+		lookbackTime:        20,
+		topQueryCount:       200,
+	}
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	assert.NoError(t, err)
+
+	logRecords := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	assert.Equal(t, 2, logRecords.Len())
+
+	var topQueryRecord, queryPlanRecord plog.LogRecord
+	for i := 0; i < logRecords.Len(); i++ {
+		switch logRecords.At(i).EventName() {
+		case "db.server.top_query":
+			topQueryRecord = logRecords.At(i)
+		case "db.server.query_plan":
+			queryPlanRecord = logRecords.At(i)
+		}
+	}
+
+	_, hasQueryPlanOnTopQuery := topQueryRecord.Attributes().Get("sqlserver.query_plan")
+	assert.False(t, hasQueryPlanOnTopQuery, "with db.server.query_plan enabled, the plan moves off db.server.top_query and onto the dedicated event")
+
+	queryHashAttr, ok := queryPlanRecord.Attributes().Get("sqlserver.query_hash")
+	assert.True(t, ok)
+	assert.Equal(t, queryHash, queryHashAttr.Str())
+
+	queryPlanHashAttr, ok := queryPlanRecord.Attributes().Get("sqlserver.query_plan_hash")
+	assert.True(t, ok)
+	assert.Equal(t, queryPlanHash, queryPlanHashAttr.Str())
+
+	queryPlanAttr, ok := queryPlanRecord.Attributes().Get("sqlserver.query_plan")
+	assert.True(t, ok)
+	assert.NotEmpty(t, queryPlanAttr.Str())
+
+	// db.system.name and db.namespace identify the engine and the database on the other three log
+	// events, so a consumer filtering or routing on either must not lose plan records.
+	dbSystemNameAttr, ok := queryPlanRecord.Attributes().Get("db.system.name")
+	assert.True(t, ok)
+	assert.Equal(t, "microsoft.sql_server", dbSystemNameAttr.Str())
+
+	dbNamespaceOnQueryPlan, ok := queryPlanRecord.Attributes().Get("db.namespace")
+	require.True(t, ok)
+	dbNamespaceOnTopQuery, ok := topQueryRecord.Attributes().Get("db.namespace")
+	require.True(t, ok)
+	// Both records describe the same statement, so they have to agree on the database.
+	assert.Equal(t, dbNamespaceOnTopQuery.Str(), dbNamespaceOnQueryPlan.Str())
+	assert.NotEmpty(t, dbNamespaceOnQueryPlan.Str())
+}
+
+// TestQueryTextAndPlanQueryDbServerQueryPlanEventDisabled covers the default configuration, where
+// db.server.query_plan is off and db.server.top_query keeps carrying the plan as it always has.
+func TestQueryTextAndPlanQueryDbServerQueryPlanEventDisabled(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Port = 1433
+	cfg.Server = "0.0.0.0"
+	enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+	cfg.Events.DbServerTopQuery.Enabled = true
+	assert.NoError(t, cfg.Validate())
+
+	configureAllScraperMetricsAndEvents(cfg, false)
+	cfg.Events.DbServerTopQuery.Enabled = true
+	cfg.Events.DbServerQueryPlan.Enabled = false
+	cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+
+	scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotNil(t, scrapers)
+
+	scraper := scrapers[0]
+	assert.NotNil(t, scraper.cache)
+
+	const totalElapsedTime = "total_elapsed_time"
+	const rowsReturned = "total_rows"
+	const totalWorkerTime = "total_worker_time"
+	const logicalReads = "total_logical_reads"
+	const logicalWrites = "total_logical_writes"
+	const physicalReads = "total_physical_reads"
+	const executionCount = "execution_count"
+	const totalGrant = "total_grant_kb"
+	const procedureExecutionCount = "procedure_execution_count"
+
+	queryHash := hex.EncodeToString([]byte("0x37849E874171E3F3"))
+	queryPlanHash := hex.EncodeToString([]byte("0xD3112909429A1B50"))
+	procedureID := "0"
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalElapsedTime, 846)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, rowsReturned, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, logicalReads, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, logicalWrites, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, physicalReads, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, executionCount, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalWorkerTime, 845)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, totalGrant, 1)
+	scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, procedureExecutionCount, 0)
+
+	scraper.client = mockClient{
+		instanceName:        scraper.config.InstanceName,
+		SQL:                 scraper.sqlQuery,
+		maxQuerySampleCount: 1000,
+		lookbackTime:        20,
+		topQueryCount:       200,
+	}
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	assert.NoError(t, err)
+
+	logRecords := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	assert.Equal(t, 1, logRecords.Len(), "only db.server.top_query is emitted while db.server.query_plan is disabled")
+
+	topQueryRecord := logRecords.At(0)
+	assert.Equal(t, "db.server.top_query", topQueryRecord.EventName())
+
+	queryPlanAttr, ok := topQueryRecord.Attributes().Get("sqlserver.query_plan")
+	assert.True(t, ok, "db.server.top_query keeps carrying the plan by default")
+	assert.NotEmpty(t, queryPlanAttr.Str())
+}
+
+// TestQueryTextAndPlanQueryDbServerQueryPlanEventNoRows covers a scrape that records nothing, which
+// emits no resource at all. db.server.query_plan is enabled, so the plan removal still runs and has
+// to cope with empty logs.
+func TestQueryTextAndPlanQueryDbServerQueryPlanEventNoRows(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Port = 1433
+	cfg.Server = "0.0.0.0"
+	cfg.Events.DbServerTopQuery.Enabled = true
+	assert.NoError(t, cfg.Validate())
+
+	configureAllScraperMetricsAndEvents(cfg, false)
+	cfg.Events.DbServerTopQuery.Enabled = true
+	cfg.Events.DbServerQueryPlan.Enabled = true
+	cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+
+	scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotNil(t, scrapers)
+
+	scraper := scrapers[0]
+	scraper.client = mockEmptyResultClient{}
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, 0, actualLogs.ResourceLogs().Len())
 }
 
 func TestInvalidQueryTextAndPlanQuery(t *testing.T) {
@@ -844,7 +1107,7 @@ func buildQuerySampleRow(sessionID, blockingSessionID, command, statement string
 		"username":                    "sa",
 		"client_app_name":             "SSMS",
 		"session_start_time":          "2025-02-12T15:00:00.000+08:00",
-		"session_duration":            "720456",
+		"session_duration":            "720",
 		"procedure_id":                "0",
 		"procedure_name":              "",
 		"blocking_start_time":         "",
@@ -901,6 +1164,39 @@ func TestRecordDatabaseSampleQueryFetchesIdleBlockers(t *testing.T) {
 		}
 	}
 	assert.True(t, foundIdleBlocker)
+}
+
+func TestSessionDurationSecondsAndZeroClamp(t *testing.T) {
+	tests := []struct {
+		name             string
+		sessionDuration  string
+		expectedDuration float64
+	}{
+		{"seconds passthrough", "720", 720},
+		{"zero clamp", "0", 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scraper := setupQuerySampleScraper(t, nil)
+			scraper.db = &sql.DB{}
+
+			row := buildQuerySampleRow("60", "0", "SELECT", "SELECT 1")
+			row["session_duration"] = tc.sessionDuration
+			scraper.client = queryRowsFuncClient{queryRowsFunc: func(context.Context, ...any) ([]sqlquery.StringMap, error) {
+				return []sqlquery.StringMap{row}, nil
+			}}
+
+			actualLogs, err := scraper.ScrapeLogs(t.Context())
+			assert.NoError(t, err)
+			assert.Equal(t, 1, actualLogs.LogRecordCount())
+
+			attrs := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes()
+			duration, ok := attrs.Get("sqlserver.session.duration")
+			assert.True(t, ok)
+			assert.Equal(t, tc.expectedDuration, duration.Double())
+		})
+	}
 }
 
 func TestRecordDatabaseSampleQueryDoesNotFetchIdleBlockersWhenNoneMissing(t *testing.T) {
@@ -1043,9 +1339,11 @@ func TestMultiStatementProcNoDuplicateRows(t *testing.T) {
 
 func TestSetupResourceBuilder(t *testing.T) {
 	tests := []struct {
-		name             string
-		config           *Config
-		expectedHostName string
+		name                  string
+		config                *Config
+		expectedHostName      string
+		expectedServerAddress string
+		expectedServerPort    int64
 	}{
 		{
 			name: "with server configuration",
@@ -1053,10 +1351,14 @@ func TestSetupResourceBuilder(t *testing.T) {
 				cfg := createDefaultConfig().(*Config)
 				cfg.Server = "testserver.example.com"
 				cfg.Port = 1433
+				cfg.Username = "sa"
+				cfg.Password = "password"
 				cfg.MetricsBuilderConfig.ResourceAttributes.HostName.Enabled = true
 				return cfg
 			}(),
-			expectedHostName: "testserver.example.com",
+			expectedHostName:      "testserver.example.com",
+			expectedServerAddress: "testserver.example.com",
+			expectedServerPort:    1433,
 		},
 		{
 			name: "with datasource configuration",
@@ -1066,7 +1368,9 @@ func TestSetupResourceBuilder(t *testing.T) {
 				cfg.MetricsBuilderConfig.ResourceAttributes.HostName.Enabled = true
 				return cfg
 			}(),
-			expectedHostName: "datasource-host.example.com",
+			expectedHostName:      "datasource-host.example.com",
+			expectedServerAddress: "datasource-host.example.com",
+			expectedServerPort:    1434,
 		},
 		{
 			name: "with datasource default port",
@@ -1076,7 +1380,24 @@ func TestSetupResourceBuilder(t *testing.T) {
 				cfg.MetricsBuilderConfig.ResourceAttributes.HostName.Enabled = true
 				return cfg
 			}(),
-			expectedHostName: "datasource-host2.example.com",
+			expectedHostName:      "datasource-host2.example.com",
+			expectedServerAddress: "datasource-host2.example.com",
+			expectedServerPort:    defaultSQLServerPort,
+		},
+		{
+			// A loopback target is only reachable when the instance is co-located with the
+			// collector, so server.address reports the collector's host name instead.
+			name: "with loopback server configuration",
+			config: func() *Config {
+				cfg := createDefaultConfig().(*Config)
+				cfg.Server = "localhost"
+				cfg.Port = 1433
+				cfg.MetricsBuilderConfig.ResourceAttributes.HostName.Enabled = true
+				return cfg
+			}(),
+			expectedHostName:      "localhost",
+			expectedServerAddress: getTestHostname(),
+			expectedServerPort:    1433,
 		},
 	}
 
@@ -1108,6 +1429,14 @@ func TestSetupResourceBuilder(t *testing.T) {
 			hostName, exists := resource.Attributes().Get("host.name")
 			assert.True(t, exists)
 			assert.Equal(t, tt.expectedHostName, hostName.AsString())
+
+			serverAddress, exists := resource.Attributes().Get("server.address")
+			assert.True(t, exists)
+			assert.Equal(t, tt.expectedServerAddress, serverAddress.AsString())
+
+			serverPort, exists := resource.Attributes().Get("server.port")
+			assert.True(t, exists)
+			assert.Equal(t, tt.expectedServerPort, serverPort.Int())
 		})
 	}
 }
@@ -1277,11 +1606,10 @@ func TestRecordDatabaseStatusMetricsUsesResourceBuilderForMetrics(t *testing.T) 
 	assert.Equal(t, int64(1434), serverPort.Int())
 }
 
-// TestPageFileScrapeErrorDoesNotBlockOtherMetrics verifies that when
-// sqlserver.database.page_file.size fails (e.g., a permission error because
-// the SQL login cannot access all databases), the concurrent scraper still
-// emits metrics from every other query group.
-func TestPageFileScrapeErrorDoesNotBlockOtherMetrics(t *testing.T) {
+// TestScrapeErrorDoesNotBlockOtherMetrics verifies that when one scraper fails
+// (e.g., a permission error), the concurrent scraper still emits metrics from
+// every other query group.
+func TestScrapeErrorDoesNotBlockOtherMetrics(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	cfg.Username = "sa"
 	cfg.Password = "password"
@@ -1289,11 +1617,11 @@ func TestPageFileScrapeErrorDoesNotBlockOtherMetrics(t *testing.T) {
 	cfg.Server = "0.0.0.0"
 	assert.NoError(t, cfg.Validate())
 
-	// Disable everything, then enable only DatabaseIO and PageFileSize so we
+	// Disable everything, then enable only DatabaseIO and ProcessCount so we
 	// get exactly two child scrapers — one that succeeds and one that fails.
 	configureAllScraperMetricsAndEvents(cfg, false)
 	cfg.Metrics.SqlserverDatabaseIo.Enabled = true
-	cfg.Metrics.SqlserverDatabasePageFileSize.Enabled = true
+	cfg.Metrics.SqlserverProcessCount.Enabled = true
 
 	scrapers, provider := setupSQLServerScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
 	assert.Len(t, scrapers, 2)
@@ -1308,7 +1636,7 @@ func TestPageFileScrapeErrorDoesNotBlockOtherMetrics(t *testing.T) {
 		switch s.sqlQuery {
 		case getSQLServerDatabaseIOQuery(s.config.InstanceName):
 			s.client = mockClient{instanceName: s.config.InstanceName, SQL: s.sqlQuery}
-		case getSQLServerDatabasePageFileQuery(s.config.InstanceName):
+		case getSQLServerProcessCountQuery(s.config.InstanceName):
 			s.client = queryRowsFuncClient{
 				queryRowsFunc: func(_ context.Context, _ ...any) ([]sqlquery.StringMap, error) {
 					return nil, permissionErr
@@ -1320,32 +1648,930 @@ func TestPageFileScrapeErrorDoesNotBlockOtherMetrics(t *testing.T) {
 	concurrent := newConcurrentMetricsScraper(scrapers, 4, zap.NewNop())
 	md, err := concurrent.ScrapeMetrics(t.Context())
 
-	// The page_file failure must surface as a PartialScrapeError so the OTel
+	// The process_count failure must surface as a PartialScrapeError so the OTel
 	// framework forwards the successful metrics instead of dropping everything.
-	// Note: PartialScrapeError embeds error without Unwrap(), so errors.Is
-	// cannot traverse it — use ErrorContains to verify the underlying message.
 	assert.True(t, scrapererror.IsPartialScrapeError(err), "error should be a PartialScrapeError so the OTel framework forwards partial metrics")
 	assert.ErrorContains(t, err, permissionErr.Error())
 
-	// DatabaseIO metrics must still be present despite the page_file failure.
-	assert.Positive(t, md.ResourceMetrics().Len(), "DatabaseIO metrics should still be emitted when page_file.size fails")
+	// DatabaseIO metrics must still be present despite the process_count failure.
+	assert.Positive(t, md.ResourceMetrics().Len(), "DatabaseIO metrics should still be emitted when process.count fails")
 
-	// Confirm page_file.size is absent and sqlserver.database.io is present.
-	var foundPageFile, foundDatabaseIO bool
+	var foundProcessCount, foundDatabaseIO bool
 	for i := 0; i < md.ResourceMetrics().Len(); i++ {
 		scopeMetrics := md.ResourceMetrics().At(i).ScopeMetrics()
 		for j := 0; j < scopeMetrics.Len(); j++ {
 			metrics := scopeMetrics.At(j).Metrics()
 			for k := 0; k < metrics.Len(); k++ {
 				switch metrics.At(k).Name() {
-				case "sqlserver.database.page_file.size":
-					foundPageFile = true
+				case "sqlserver.process.count":
+					foundProcessCount = true
 				case "sqlserver.database.io":
 					foundDatabaseIO = true
 				}
 			}
 		}
 	}
-	assert.False(t, foundPageFile, "sqlserver.database.page_file.size should not appear when its query errors")
-	assert.True(t, foundDatabaseIO, "sqlserver.database.io should still appear even when page_file.size errors")
+	assert.False(t, foundProcessCount, "sqlserver.process.count should not appear when its query errors")
+	assert.True(t, foundDatabaseIO, "sqlserver.database.io should still appear even when process.count errors")
+}
+
+// TestSetupResourceBuilder_SetsVersionAndEdition verifies that db.system.version and
+// sqlserver.db.edition are stamped onto the resource when non-empty and enabled.
+func TestSetupResourceBuilder_SetsVersionAndEdition(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Server = "testserver.example.com"
+	cfg.Port = 1433
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	cfg.MetricsBuilderConfig.ResourceAttributes.SqlserverDbEdition.Enabled = true
+	require.NoError(t, cfg.Validate())
+
+	settings := receivertest.NewNopSettings(metadata.Type)
+	scraper := newSQLServerScraper(
+		settings.ID,
+		"SELECT 1",
+		sqlquery.TelemetryConfig{},
+		func() (*sql.DB, error) { return nil, nil },
+		func(_ sqlquery.Db, _ string, _ *zap.Logger, _ sqlquery.TelemetryConfig) sqlquery.DbClient {
+			return nil
+		},
+		settings,
+		cfg,
+		nil,
+	)
+	scraper.mb = metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, settings)
+	scraper.dbVersion = "15.0.4261.1"
+	scraper.dbEdition = "enterprise"
+
+	row := sqlquery.StringMap{
+		computerNameKey: "test-computer",
+		instanceNameKey: "test-instance",
+	}
+
+	rb := scraper.setupResourceBuilder(scraper.mb.NewResourceBuilder(), row)
+	resource := rb.Emit()
+
+	version, ok := resource.Attributes().Get("db.system.version")
+	assert.True(t, ok, "db.system.version should be present")
+	assert.Equal(t, "15.0.4261.1", version.Str())
+
+	edition, ok := resource.Attributes().Get("sqlserver.db.edition")
+	assert.True(t, ok, "sqlserver.db.edition should be present")
+	assert.Equal(t, "enterprise", edition.Str())
+}
+
+// TestSetupResourceBuilder_EmptyVersionAndEditionNotEmitted verifies that db.system.version
+// and sqlserver.db.edition are not emitted when empty.
+func TestSetupResourceBuilder_EmptyVersionAndEditionNotEmitted(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Server = "testserver.example.com"
+	cfg.Port = 1433
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	cfg.MetricsBuilderConfig.ResourceAttributes.SqlserverDbEdition.Enabled = true
+	require.NoError(t, cfg.Validate())
+
+	settings := receivertest.NewNopSettings(metadata.Type)
+	scraper := newSQLServerScraper(
+		settings.ID,
+		"SELECT 1",
+		sqlquery.TelemetryConfig{},
+		func() (*sql.DB, error) { return nil, nil },
+		func(_ sqlquery.Db, _ string, _ *zap.Logger, _ sqlquery.TelemetryConfig) sqlquery.DbClient {
+			return nil
+		},
+		settings,
+		cfg,
+		nil,
+	)
+	scraper.mb = metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, settings)
+	// dbVersion and dbEdition left as "" (zero value)
+
+	row := sqlquery.StringMap{
+		computerNameKey: "test-computer",
+		instanceNameKey: "test-instance",
+	}
+
+	rb := scraper.setupResourceBuilder(scraper.mb.NewResourceBuilder(), row)
+	resource := rb.Emit()
+
+	_, ok := resource.Attributes().Get("db.system.version")
+	assert.False(t, ok, "db.system.version should not be emitted when empty")
+
+	_, ok = resource.Attributes().Get("sqlserver.db.edition")
+	assert.False(t, ok, "sqlserver.db.edition should not be emitted when empty")
+}
+
+// findLogAttr returns the first value recorded for attrName across all log
+// records whose event name is eventName.
+func findLogAttr(logs plog.Logs, eventName, attrName string) (string, bool) {
+	for i := 0; i < logs.ResourceLogs().Len(); i++ {
+		scopeLogs := logs.ResourceLogs().At(i).ScopeLogs()
+		for j := 0; j < scopeLogs.Len(); j++ {
+			records := scopeLogs.At(j).LogRecords()
+			for k := 0; k < records.Len(); k++ {
+				record := records.At(k)
+				if record.EventName() != eventName {
+					continue
+				}
+				if val, ok := record.Attributes().Get(attrName); ok {
+					return val.Str(), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// seedTopQueryCacheForTests primes the counter cache with values below the ones
+// in queryTextAndPlanQueryData.txt. The top query collection only reports a row
+// whose total elapsed time grew since the previous scrape, so without this the
+// first scrape emits nothing. No-op for scrapers that do not collect top queries.
+func seedTopQueryCacheForTests(scraper *sqlServerScraperHelper) {
+	const (
+		executionCount          = "execution_count"
+		logicalReads            = "total_logical_reads"
+		logicalWrites           = "total_logical_writes"
+		physicalReads           = "total_physical_reads"
+		procedureExecutionCount = "procedure_execution_count"
+		rowsReturned            = "total_rows"
+		totalElapsedTime        = "total_elapsed_time"
+		totalGrant              = "total_grant_kb"
+		totalWorkerTime         = "total_worker_time"
+	)
+
+	queryHash := hex.EncodeToString([]byte("0x37849E874171E3F3"))
+	queryPlanHash := hex.EncodeToString([]byte("0xD3112909429A1B50"))
+	procedureID := "0"
+
+	for column, value := range map[string]int64{
+		totalElapsedTime:        846,
+		totalWorkerTime:         845,
+		rowsReturned:            1,
+		logicalReads:            1,
+		logicalWrites:           1,
+		physicalReads:           1,
+		executionCount:          1,
+		totalGrant:              1,
+		procedureExecutionCount: 0,
+	} {
+		scraper.cacheAndDiff(queryHash, queryPlanHash, procedureID, column, value)
+	}
+}
+
+// TestCommentKeysAreScopedPerEventCollection asserts each event collection reads
+// collect_full_query_text and allowed_comment_keys from its own config block, so
+// enabling them for one collection does not enable them for the other.
+func TestCommentKeysAreScopedPerEventCollection(t *testing.T) {
+	const guidAttr = "db.query.comment_tags.nr_service_guid"
+
+	// Both testdata fixtures carry an nr_service_guid comment, with a distinct
+	// value per event, so a cross-wired read would be visible.
+	const topQueryGUID = "test-guid-123"
+	const querySampleGUID = "test-guid-456"
+
+	tests := map[string]struct {
+		configure         func(cfg *Config)
+		wantTopQueryGUID  string
+		wantQuerySampleID string
+	}{
+		"top query only": {
+			configure: func(cfg *Config) {
+				cfg.TopQueryCollection.CollectFullQueryText = true
+				cfg.TopQueryCollection.AllowedCommentKeys = []string{"nr_service_guid"}
+			},
+			wantTopQueryGUID:  topQueryGUID,
+			wantQuerySampleID: "",
+		},
+		"query sample only": {
+			configure: func(cfg *Config) {
+				cfg.QuerySample.CollectFullQueryText = true
+				cfg.QuerySample.AllowedCommentKeys = []string{"nr_service_guid"}
+			},
+			wantTopQueryGUID:  "",
+			wantQuerySampleID: querySampleGUID,
+		},
+		"both collections": {
+			configure: func(cfg *Config) {
+				cfg.TopQueryCollection.CollectFullQueryText = true
+				cfg.TopQueryCollection.AllowedCommentKeys = []string{"nr_service_guid"}
+				cfg.QuerySample.CollectFullQueryText = true
+				cfg.QuerySample.AllowedCommentKeys = []string{"nr_service_guid"}
+			},
+			wantTopQueryGUID:  topQueryGUID,
+			wantQuerySampleID: querySampleGUID,
+		},
+		"neither collection": {
+			configure:         func(*Config) {},
+			wantTopQueryGUID:  "",
+			wantQuerySampleID: "",
+		},
+		"allowed keys omitted": {
+			// collect_full_query_text alone must not surface the comment tag:
+			// the key still has to be allow-listed on the same block.
+			configure: func(cfg *Config) {
+				cfg.TopQueryCollection.CollectFullQueryText = true
+				cfg.QuerySample.CollectFullQueryText = true
+			},
+			wantTopQueryGUID:  "",
+			wantQuerySampleID: "",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Username = "sa"
+			cfg.Password = "password"
+			cfg.Port = 1433
+			cfg.Server = "0.0.0.0"
+			enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+			require.NoError(t, cfg.Validate())
+
+			configureAllScraperMetricsAndEvents(cfg, false)
+			cfg.Events.DbServerTopQuery.Enabled = true
+			cfg.Events.DbServerQuerySample.Enabled = true
+			cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+			tc.configure(cfg)
+
+			scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+			require.NotEmpty(t, scrapers)
+
+			var gotTopQueryGUID, gotQuerySampleGUID string
+			for _, scraper := range scrapers {
+				scraper.client = mockClient{
+					instanceName:        scraper.config.InstanceName,
+					SQL:                 scraper.sqlQuery,
+					maxQuerySampleCount: 1000,
+					lookbackTime:        20,
+					topQueryCount:       200,
+					maxRowsPerQuery:     100,
+				}
+				seedTopQueryCacheForTests(scraper)
+
+				logs, err := scraper.ScrapeLogs(t.Context())
+				require.NoError(t, err)
+
+				if val, ok := findLogAttr(logs, "db.server.top_query", guidAttr); ok && val != "" {
+					gotTopQueryGUID = val
+				}
+				if val, ok := findLogAttr(logs, "db.server.query_sample", guidAttr); ok && val != "" {
+					gotQuerySampleGUID = val
+				}
+			}
+
+			assert.Equal(t, tc.wantTopQueryGUID, gotTopQueryGUID,
+				"db.server.top_query must read allowed_comment_keys from top_query_collection only")
+			assert.Equal(t, tc.wantQuerySampleID, gotQuerySampleGUID,
+				"db.server.query_sample must read allowed_comment_keys from query_sample_collection only")
+		})
+	}
+}
+
+// fullTextRowsClient returns the fixture rows of the wrapped client with the given columns replaced.
+type fullTextRowsClient struct {
+	mockClient
+	override map[string]string
+}
+
+func (c fullTextRowsClient) QueryRows(ctx context.Context, args ...any) ([]sqlquery.StringMap, error) {
+	rows, err := c.mockClient.QueryRows(ctx, args...)
+	for _, row := range rows {
+		maps.Copy(row, c.override)
+	}
+	return rows, err
+}
+
+// TestFullQueryTextOfWindowedRows feeds rows shaped like the SQL output for a statement after offset 0 (the text
+// from the window start to the statement end, offsets relative to it, and the head of the batch) through both
+// event collections, and checks the text, the comment tag and the hash that reach the log record.
+func TestFullQueryTextOfWindowedRows(t *testing.T) {
+	const (
+		statement = "SELECT a FROM t WHERE id = 5"
+		textAttr  = "db.query.full_text"
+		guidAttr  = "db.query.comment_tags.nr_service_guid"
+		hashAttr  = "db.query.text.normalized.hash"
+	)
+	_, wantHash := sqlnormalizer.NormalizeSQLAndHash("SELECT a FROM t WHERE id = ?")
+
+	// windowRow is the row for a window that is the given text before the statement, then the statement.
+	windowRow := func(beforeStatement, head string) map[string]string {
+		start := utf16Bytes(beforeStatement)
+		return map[string]string{
+			"full_query_text":        beforeStatement + statement,
+			"statement_start_offset": strconv.Itoa(start),
+			"statement_end_offset":   strconv.Itoa(start + (len(statement)-1)*2),
+			"full_query_text_head":   head,
+		}
+	}
+	longHead := ("/* nr_service_guid=G-LONG,filler=" + strings.Repeat("z", 2*fullQueryTextHeadChars) + " */ SELECT 1; ")[:fullQueryTextHeadChars]
+	batchHead := "/* nr_service_guid=G-1 */ SELECT 1; "
+
+	tests := map[string]struct {
+		row      map[string]string
+		wantText string
+		wantGUID string
+	}{
+		"a window with a comment directly before the statement": {
+			row:      windowRow("x; /* note */ ", batchHead),
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+		},
+		"a window with no comment": {
+			row:      windowRow("x; ", batchHead),
+			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+		},
+		"a window in a batch shorter than the window": {
+			// The text starts at the start of the batch, so there is no head and the tag is read from the text.
+			row:      windowRow("/* nr_service_guid=G-2 */ SELECT 1; /* note */ ", ""),
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-2",
+		},
+		"parameter declarations before the leading comment of the head": {
+			row:      windowRow("x; ", "(@p1 int)/* nr_service_guid=G-3 */ SELECT 1; "),
+			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "G-3",
+		},
+		"a statement at offset 0 keeps the whole batch": {
+			row: map[string]string{
+				"full_query_text":        "/* nr_service_guid=G-4 */ " + statement,
+				"statement_start_offset": "0",
+				"statement_end_offset":   strconv.Itoa((len("/* nr_service_guid=G-4 */ "+statement) - 1) * 2),
+				"full_query_text_head":   "",
+			},
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-4",
+		},
+		"text that is not ASCII in the window": {
+			row:      windowRow("caf\u00e9 \U0001F600; /* note */ ", batchHead),
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+		},
+		"a window after the batch start and no head": {
+			row:      windowRow("x; ", ""),
+			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "",
+		},
+		"a leading comment longer than the head": {
+			row:      windowRow("x; ", longHead),
+			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Username = "sa"
+			cfg.Password = "password"
+			cfg.Port = 1433
+			cfg.Server = "0.0.0.0"
+			enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+			require.NoError(t, cfg.Validate())
+			configureAllScraperMetricsAndEvents(cfg, false)
+			cfg.Events.DbServerTopQuery.Enabled = true
+			cfg.Events.DbServerQuerySample.Enabled = true
+			cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+			cfg.TopQueryCollection.CollectFullQueryText = true
+			cfg.TopQueryCollection.AllowedCommentKeys = []string{"nr_service_guid"}
+			cfg.QuerySample.CollectFullQueryText = true
+			cfg.QuerySample.AllowedCommentKeys = []string{"nr_service_guid"}
+
+			scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+			require.NotEmpty(t, scrapers)
+
+			got := map[string]map[string]string{}
+			for _, scraper := range scrapers {
+				scraper.client = fullTextRowsClient{
+					mockClient: mockClient{
+						instanceName:        scraper.config.InstanceName,
+						SQL:                 scraper.sqlQuery,
+						maxQuerySampleCount: 1000,
+						lookbackTime:        20,
+						topQueryCount:       200,
+						maxRowsPerQuery:     100,
+					},
+					override: tc.row,
+				}
+				seedTopQueryCacheForTests(scraper)
+				logs, err := scraper.ScrapeLogs(t.Context())
+				require.NoError(t, err)
+				for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+					for _, attr := range []string{textAttr, guidAttr, hashAttr} {
+						if val, ok := findLogAttr(logs, event, attr); ok {
+							if got[event] == nil {
+								got[event] = map[string]string{}
+							}
+							got[event][attr] = val
+						}
+					}
+				}
+			}
+
+			for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+				require.Contains(t, got, event, "no %s record was produced", event)
+				assert.Equal(t, tc.wantText, got[event][textAttr], "%s %s", event, textAttr)
+				assert.Equal(t, tc.wantGUID, got[event][guidAttr], "%s %s", event, guidAttr)
+				assert.Equal(t, wantHash, got[event][hashAttr], "%s %s must not depend on the comment before the statement", event, hashAttr)
+			}
+		})
+	}
+}
+
+// newTopProcedureScraper builds a logs scraper with only the top procedure
+// event enabled, so scrapers[0] is always the top procedure scraper.
+func newTopProcedureScraper(t *testing.T) *sqlServerScraperHelper {
+	t.Helper()
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Port = 1433
+	cfg.Server = "0.0.0.0"
+	enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+	configureAllScraperMetricsAndEvents(cfg, false)
+	cfg.Events.DbServerTopProcedure.Enabled = true
+	require.NoError(t, cfg.Validate())
+
+	scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	require.NotEmpty(t, scrapers)
+
+	scraper := scrapers[0]
+	require.NotNil(t, scraper.cache)
+	scraper.client = mockClient{
+		instanceName: scraper.config.InstanceName,
+		SQL:          scraper.sqlQuery,
+	}
+	return scraper
+}
+
+// seedProcedureCache primes the delta cache so the next scrape produces deltas rather
+// than only seeding. Mirrors the key layout used by recordDatabaseTopProcedure; the
+// fixture's procedures all live in database 5.
+func seedProcedureCache(scraper *sqlServerScraperHelper, procedureID string, values map[string]int64) {
+	const fixtureDatabaseID = "5"
+	for column, value := range values {
+		scraper.cacheAndDiff(fixtureDatabaseID, procedureID, "0", column, value)
+	}
+}
+
+func TestTopProcedureQuery(t *testing.T) {
+	scraper := newTopProcedureScraper(t)
+
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1000,
+		"total_worker_time":    30_000_000,
+		"total_elapsed_time":   60_000_000,
+		"total_physical_reads": 100,
+		"total_logical_reads":  400_000,
+		"total_logical_writes": 500,
+		"total_spills":         20,
+	})
+	seedProcedureCache(scraper, "7654321", map[string]int64{
+		"execution_count":      200,
+		"total_worker_time":    4_000_000,
+		"total_elapsed_time":   8_000_000,
+		"total_physical_reads": 5,
+		"total_logical_reads":  15_000,
+		"total_logical_writes": 3_000,
+		"total_spills":         0,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	expectedFile := filepath.Join("testdata", "expectedTopProcedureQuery.yaml")
+	// Uncomment line below to re-generate expected logs.
+	// golden.WriteLogs(t, expectedFile, actualLogs)
+	expectedLogs, err := golden.ReadLogs(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreTimestamp()))
+
+	records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	assert.Equal(t, "db.server.top_procedure", records.At(0).EventName())
+}
+
+// The first scrape has nothing to diff against, so it must only prime the cache.
+func TestTopProcedureFirstScrapeSeedsCacheOnly(t *testing.T) {
+	scraper := newTopProcedureScraper(t)
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 0, actualLogs.ResourceLogs().Len(), "first scrape should only seed the cache")
+	assert.Positive(t, scraper.cache.Len(), "first scrape should have cached the procedure counters")
+	assert.True(t, scraper.lastExecutionTimestamp.After(time.Unix(0, 0)),
+		"a seeding scrape should still record its execution time")
+}
+
+// A scrape arriving before the interval elapses is skipped even when it has data to report.
+func TestTopProcedureRespectsCollectionInterval(t *testing.T) {
+	seed := func(scraper *sqlServerScraperHelper) {
+		seedProcedureCache(scraper, "1234567", map[string]int64{
+			"execution_count":      1000,
+			"total_worker_time":    30_000_000,
+			"total_elapsed_time":   60_000_000,
+			"total_physical_reads": 100,
+			"total_logical_reads":  400_000,
+			"total_logical_writes": 500,
+			"total_spills":         20,
+		})
+	}
+
+	t.Run("skipped within the interval", func(t *testing.T) {
+		scraper := newTopProcedureScraper(t)
+		scraper.config.TopProcedureCollection.CollectionInterval = time.Minute
+		seed(scraper)
+		scraper.lastExecutionTimestamp = time.Now()
+
+		actualLogs, err := scraper.ScrapeLogs(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 0, actualLogs.ResourceLogs().Len(), "scrape within the collection interval should be skipped")
+	})
+
+	t.Run("runs once the interval has elapsed", func(t *testing.T) {
+		scraper := newTopProcedureScraper(t)
+		scraper.config.TopProcedureCollection.CollectionInterval = time.Minute
+		seed(scraper)
+		scraper.lastExecutionTimestamp = time.Now().Add(-2 * time.Minute)
+
+		actualLogs, err := scraper.ScrapeLogs(t.Context())
+		require.NoError(t, err)
+		assert.Positive(t, actualLogs.ResourceLogs().Len(), "scrape after the collection interval should run")
+	})
+}
+
+// A procedure that has not executed since the last scrape has a zero execution delta
+// and must be dropped rather than emitted with empty counters.
+func TestTopProcedureSkipsUnexecutedProcedures(t *testing.T) {
+	scraper := newTopProcedureScraper(t)
+
+	// Seed with the fixture's own cumulative values so every delta is zero.
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1500,
+		"total_worker_time":    45_000_000,
+		"total_elapsed_time":   90_000_000,
+		"total_physical_reads": 120,
+		"total_logical_reads":  480_000,
+		"total_logical_writes": 600,
+		"total_spills":         24,
+	})
+	seedProcedureCache(scraper, "7654321", map[string]int64{
+		"execution_count":      300,
+		"total_worker_time":    6_000_000,
+		"total_elapsed_time":   12_000_000,
+		"total_physical_reads": 10,
+		"total_logical_reads":  20_000,
+		"total_logical_writes": 4_000,
+		"total_spills":         0,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 0, actualLogs.ResourceLogs().Len(), "procedures with no new executions should not be reported")
+}
+
+// Procedures must be ranked by elapsed time accrued since the last scrape, not by the
+// cumulative total the query orders on. usp_UpdateInventory has the smaller lifetime
+// total but the larger delta here, so it is the one that survives a top count of 1.
+func TestTopProcedureRanksByElapsedTimeDelta(t *testing.T) {
+	scraper := newTopProcedureScraper(t)
+	scraper.config.TopProcedureCollection.TopProcedureCount = 1
+
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1499,
+		"total_worker_time":    44_999_000,
+		"total_elapsed_time":   89_999_000, // delta of 1ms despite the largest total
+		"total_physical_reads": 119,
+		"total_logical_reads":  479_999,
+		"total_logical_writes": 599,
+		"total_spills":         23,
+	})
+	seedProcedureCache(scraper, "7654321", map[string]int64{
+		"execution_count":      100,
+		"total_worker_time":    1_000_000,
+		"total_elapsed_time":   2_000_000, // delta of 10s
+		"total_physical_reads": 1,
+		"total_logical_reads":  1_000,
+		"total_logical_writes": 100,
+		"total_spills":         0,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	require.Equal(t, 1, records.Len(), "top_procedure_count should cap the reported procedures")
+
+	name, ok := records.At(0).Attributes().Get("sqlserver.procedure_name")
+	require.True(t, ok)
+	assert.Equal(t, "[sales].[usp_UpdateInventory]", name.Str(),
+		"the procedure with the largest elapsed-time delta should win, not the largest cumulative total")
+}
+
+// procedureLookbackSeconds has no config knob of its own: on the first scrape it falls back to
+// CollectionInterval, and afterwards it tracks the actual time since the last successful scrape
+// (plus a fixed scheduling buffer), mirroring how oracledbreceiver derives its own lookback window.
+func TestProcedureLookbackSeconds(t *testing.T) {
+	t.Run("falls back to the collection interval on the first scrape", func(t *testing.T) {
+		scraper := newTopProcedureScraper(t)
+		scraper.config.TopProcedureCollection.CollectionInterval = 90 * time.Second
+
+		assert.Equal(t, 90, scraper.procedureLookbackSeconds())
+	})
+
+	t.Run("tracks elapsed time since the last scrape plus the scheduling buffer", func(t *testing.T) {
+		scraper := newTopProcedureScraper(t)
+		scraper.lastExecutionTimestamp = time.Now().Add(-65 * time.Second)
+
+		got := scraper.procedureLookbackSeconds()
+		assert.GreaterOrEqual(t, got, 75, "expected roughly 65s elapsed plus a 10s buffer")
+		assert.LessOrEqual(t, got, 80, "expected roughly 65s elapsed plus a 10s buffer, with some slack for test timing")
+	})
+}
+
+func TestRecordTempDBMetrics(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Server = "0.0.0.0"
+	cfg.Port = 1433
+	assert.NoError(t, cfg.Validate())
+	cfg.Metrics.SqlserverDatabaseTempdbSpace.Enabled = true
+
+	scrapers, provider := setupSQLServerScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotEmpty(t, scrapers)
+	defer func() { assert.NoError(t, provider.close()) }()
+
+	var tempDBScraper *sqlServerScraperHelper
+	for _, s := range scrapers {
+		if s.sqlQuery == getSQLServerTempDBSpaceQuery() {
+			tempDBScraper = s
+			break
+		}
+	}
+	assert.NotNil(t, tempDBScraper, "tempdb scraper should be present")
+
+	err := tempDBScraper.Start(t.Context(), componenttest.NewNopHost())
+	assert.NoError(t, err)
+	defer assert.NoError(t, tempDBScraper.Shutdown(t.Context()))
+
+	tempDBScraper.client = mockClient{
+		SQL: tempDBScraper.sqlQuery,
+	}
+
+	actualMetrics, err := tempDBScraper.ScrapeMetrics(t.Context())
+	assert.NoError(t, err)
+
+	// 5 tempdb.space states (user_objects, internal_objects, version_store, free, mixed_extents)
+	var totalDP int
+	for i := 0; i < actualMetrics.ResourceMetrics().Len(); i++ {
+		rm := actualMetrics.ResourceMetrics().At(i)
+		for j := 0; j < rm.ScopeMetrics().Len(); j++ {
+			sm := rm.ScopeMetrics().At(j)
+			for k := 0; k < sm.Metrics().Len(); k++ {
+				m := sm.Metrics().At(k)
+				if m.Name() == metadata.MetricsInfo.SqlserverDatabaseTempdbSpace.Name {
+					totalDP += m.Sum().DataPoints().Len()
+				}
+			}
+		}
+	}
+	assert.Equal(t, 5, totalDP)
+}
+
+func TestRecordTempDBContentionMetrics(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Server = "0.0.0.0"
+	cfg.Port = 1433
+	assert.NoError(t, cfg.Validate())
+	cfg.Metrics.SqlserverTempdbAllocationWaitersCount.Enabled = true
+
+	scrapers, provider := setupSQLServerScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotEmpty(t, scrapers)
+	defer func() { assert.NoError(t, provider.close()) }()
+
+	var contentionScraper *sqlServerScraperHelper
+	for _, s := range scrapers {
+		if s.sqlQuery == getSQLServerTempDBContentionQuery() {
+			contentionScraper = s
+			break
+		}
+	}
+	assert.NotNil(t, contentionScraper, "tempdb contention scraper should be present")
+
+	err := contentionScraper.Start(t.Context(), componenttest.NewNopHost())
+	assert.NoError(t, err)
+	defer assert.NoError(t, contentionScraper.Shutdown(t.Context()))
+
+	contentionScraper.client = mockClient{
+		SQL: contentionScraper.sqlQuery,
+	}
+
+	actualMetrics, err := contentionScraper.ScrapeMetrics(t.Context())
+	assert.NoError(t, err)
+
+	// 4 allocation page types = 4 data points
+	var totalDP int
+	for i := 0; i < actualMetrics.ResourceMetrics().Len(); i++ {
+		rm := actualMetrics.ResourceMetrics().At(i)
+		for j := 0; j < rm.ScopeMetrics().Len(); j++ {
+			sm := rm.ScopeMetrics().At(j)
+			for k := 0; k < sm.Metrics().Len(); k++ {
+				m := sm.Metrics().At(k)
+				if m.Name() == metadata.MetricsInfo.SqlserverTempdbAllocationWaitersCount.Name {
+					totalDP += m.Gauge().DataPoints().Len()
+				}
+			}
+		}
+	}
+	assert.Equal(t, 4, totalDP)
+}
+
+// newProcedureDefinitionScraper builds a logs scraper with both the top procedure and
+// procedure definition events enabled.
+func newProcedureDefinitionScraper(t *testing.T) *sqlServerScraperHelper {
+	t.Helper()
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Port = 1433
+	cfg.Server = "0.0.0.0"
+	enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+	configureAllScraperMetricsAndEvents(cfg, false)
+	cfg.Events.DbServerTopProcedure.Enabled = true
+	cfg.Events.DbServerProcedureDefinition.Enabled = true
+	require.NoError(t, cfg.Validate())
+
+	scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	require.NotEmpty(t, scrapers)
+
+	scraper := scrapers[0]
+	require.NotNil(t, scraper.cache)
+	scraper.client = mockClient{
+		SQL: scraper.sqlQuery,
+	}
+	return scraper
+}
+
+func TestProcedureDefinitionEvent(t *testing.T) {
+	scraper := newProcedureDefinitionScraper(t)
+
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1000,
+		"total_worker_time":    30_000_000,
+		"total_elapsed_time":   60_000_000,
+		"total_physical_reads": 100,
+		"total_logical_reads":  400_000,
+		"total_logical_writes": 500,
+		"total_spills":         20,
+	})
+	seedProcedureCache(scraper, "7654321", map[string]int64{
+		"execution_count":      200,
+		"total_worker_time":    4_000_000,
+		"total_elapsed_time":   8_000_000,
+		"total_physical_reads": 5,
+		"total_logical_reads":  15_000,
+		"total_logical_writes": 3_000,
+		"total_spills":         0,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	expectedFile := filepath.Join("testdata", "expectedProcedureDefinition.yaml")
+	// Uncomment line below to re-generate expected logs.
+	// golden.WriteLogs(t, expectedFile, actualLogs)
+	expectedLogs, err := golden.ReadLogs(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreTimestamp()))
+
+	records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+
+	// Verify both event types are present: top_procedure followed by procedure_definition.
+	eventNames := make([]string, records.Len())
+	for i := range records.Len() {
+		eventNames[i] = records.At(i).EventName()
+	}
+	assert.Contains(t, eventNames, "db.server.top_procedure")
+	assert.Contains(t, eventNames, "db.server.procedure_definition")
+}
+
+func TestProcedureDefinitionNotEmittedWhenDisabled(t *testing.T) {
+	// Use the standard top-procedure scraper which has procedure_definition disabled.
+	scraper := newTopProcedureScraper(t)
+
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1000,
+		"total_worker_time":    30_000_000,
+		"total_elapsed_time":   60_000_000,
+		"total_physical_reads": 100,
+		"total_logical_reads":  400_000,
+		"total_logical_writes": 500,
+		"total_spills":         20,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	for i := range records.Len() {
+		assert.NotEqual(t, "db.server.procedure_definition", records.At(i).EventName(),
+			"procedure_definition event must not be emitted when disabled")
+	}
+}
+
+func TestProcedureDefinitionEmptyDefinition(t *testing.T) {
+	scraper := newProcedureDefinitionScraper(t)
+	scraper.client = mockClient{
+		SQL:                  scraper.sqlQuery,
+		procedureFixtureFile: "topProcedureQueryEmptyDefinition.txt",
+	}
+
+	seedProcedureCache(scraper, "1234567", map[string]int64{
+		"execution_count":      1000,
+		"total_worker_time":    30_000_000,
+		"total_elapsed_time":   60_000_000,
+		"total_physical_reads": 100,
+		"total_logical_reads":  400_000,
+		"total_logical_writes": 500,
+		"total_spills":         20,
+	})
+
+	actualLogs, err := scraper.ScrapeLogs(t.Context())
+	require.NoError(t, err)
+
+	records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	for i := range records.Len() {
+		if records.At(i).EventName() == "db.server.procedure_definition" {
+			def, ok := records.At(i).Attributes().Get("sqlserver.procedure.definition")
+			require.True(t, ok)
+			assert.Empty(t, def.Str(), "empty definition should be emitted as an empty string")
+			return
+		}
+	}
+	t.Fatal("expected at least one db.server.procedure_definition event")
+}
+
+func TestRecordWorkerThreadMetrics(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "sa"
+	cfg.Password = "password"
+	cfg.Server = "0.0.0.0"
+	cfg.Port = 1433
+	assert.NoError(t, cfg.Validate())
+	cfg.Metrics.SqlserverWorkerThreadCount.Enabled = true
+	cfg.Metrics.SqlserverWorkerRequestCount.Enabled = true
+	cfg.Metrics.SqlserverThreadPoolTaskCount.Enabled = true
+
+	scrapers, provider := setupSQLServerScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+	assert.NotEmpty(t, scrapers)
+	defer func() { assert.NoError(t, provider.close()) }()
+
+	var workerScraper *sqlServerScraperHelper
+	for _, s := range scrapers {
+		if s.sqlQuery == getSQLServerWorkerThreadsQuery(cfg.InstanceName) {
+			workerScraper = s
+			break
+		}
+	}
+	require.NotNil(t, workerScraper, "worker threads scraper should be present")
+
+	require.NoError(t, workerScraper.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() { assert.NoError(t, workerScraper.Shutdown(t.Context())) }()
+
+	workerScraper.client = mockClient{
+		instanceName: cfg.InstanceName,
+		SQL:          workerScraper.sqlQuery,
+	}
+
+	actualMetrics, err := workerScraper.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	expectedFile := filepath.Join("testdata", "expectedWorkerThreads.yaml")
+	// Uncomment line below to re-generate expected metrics.
+	// golden.WriteMetrics(t, expectedFile, actualMetrics)
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+
+	assert.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics,
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder()), expectedFile)
+}
+
+func TestIsWorkerThreadsQueryEnabled(t *testing.T) {
+	assert.False(t, isWorkerThreadsQueryEnabled(nil))
+
+	metrics := &metadata.MetricsConfig{}
+	assert.False(t, isWorkerThreadsQueryEnabled(metrics))
+
+	metrics.SqlserverWorkerThreadCount.Enabled = true
+	assert.True(t, isWorkerThreadsQueryEnabled(metrics))
+
+	metrics.SqlserverWorkerThreadCount.Enabled = false
+	metrics.SqlserverWorkerRequestCount.Enabled = true
+	assert.True(t, isWorkerThreadsQueryEnabled(metrics))
+
+	metrics.SqlserverWorkerRequestCount.Enabled = false
+	metrics.SqlserverThreadPoolTaskCount.Enabled = true
+	assert.True(t, isWorkerThreadsQueryEnabled(metrics))
 }

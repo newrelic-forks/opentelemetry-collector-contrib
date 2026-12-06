@@ -31,6 +31,17 @@ $defs:
   query_sample:
     type: object
     properties:
+      allowed_comment_keys:
+        description: AllowedCommentKeys are SQL comment keys extracted into db.query.comment_tags.
+        type: array
+        items:
+          type: string
+      collect_full_query_text:
+        description: CollectFullQueryText enables collection of the full SQL batch
+          text (st.text) in addition to the statement-level substring already captured
+          in db.query.text. When enabled, db.query.full_text and query.comments are
+          populated in log records.
+        type: boolean
       max_rows_per_query:
         type: integer
         x-customType: uint64
@@ -41,9 +52,42 @@ $defs:
           time spent on the server. Zero means no timeout.
         type: string
         format: duration
+  top_procedure_collection:
+    description: TopProcedureCollection configures the collection of stored procedure
+      statistics. Candidate rows are fetched up to MaxProcedureSampleCount, then the
+      TopProcedureCount procedures with the largest elapsed-time delta over the interval
+      are reported.
+    type: object
+    properties:
+      collection_interval:
+        description: CollectionInterval throttles the query and sets the window the
+          deltas cover.
+        type: string
+        format: duration
+      max_procedure_sample_count:
+        type: integer
+        x-customType: uint
+      timeout:
+        description: Timeout bounds one top procedure run. Zero means no timeout.
+        type: string
+        format: duration
+      top_procedure_count:
+        type: integer
+        x-customType: uint
   top_query_collection:
     type: object
     properties:
+      allowed_comment_keys:
+        description: AllowedCommentKeys are SQL comment keys extracted into db.query.comment_tags.
+        type: array
+        items:
+          type: string
+      collect_full_query_text:
+        description: CollectFullQueryText enables collection of the full SQL batch
+          text (st.text) in addition to the statement-level substring already captured
+          in db.query.text. When enabled, db.query.full_text and query.comments are
+          populated in log records.
+        type: boolean
       collection_interval:
         type: string
         format: duration
@@ -68,23 +112,31 @@ $defs:
 description: Config defines configuration for a sqlserver receiver.
 type: object
 properties:
-  allowed_comment_keys:
-    type: array
-    items:
-      type: string
-  collect_full_query_text:
-    description: CollectFullQueryText enables collection of the full SQL batch text
-      (st.text) in addition to the statement-level substring already captured in db.query.text.
-      When enabled, db.query.full_text and query.comments are populated in log records.
-    type: boolean
   computer_name:
     type: string
   connection_pool:
     description: ConnectionPool tunes the shared database connection pool used by
       all scrapers of this receiver.
     $ref: connection_pool
+  databases:
+    description: Databases limits the per-database metrics and the events to the listed
+      databases. Empty reports on every database.
+    type: array
+    items:
+      type: string
   datasource:
     type: string
+  db_auth:
+    description: DBAuth optionally references a database credential provider extension.
+      When set, the provider supplies the secret at connection time. Username remains
+      available as provider input; a static password cannot be set.
+    $ref: /config/configdbauth.id
+  exclude_databases:
+    description: ExcludeDatabases lists databases left out of the per-database metrics
+      and the events. A database in both lists is excluded.
+    type: array
+    items:
+      type: string
   instance_name:
     type: string
   max_concurrent_queries:
@@ -104,6 +156,8 @@ properties:
     format: duration
   server:
     type: string
+  top_procedure_collection:
+    $ref: top_procedure_collection
   top_query_collection:
     description: EnableTopQueryCollection enables the collection of the top queries
       by the execution time. It will collect the top N queries based on totalElapsedTimeDiffs

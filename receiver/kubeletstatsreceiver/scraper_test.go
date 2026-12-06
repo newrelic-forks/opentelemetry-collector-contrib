@@ -7,15 +7,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
@@ -23,6 +26,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/pmetrictest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver/internal/kubelet"
@@ -61,6 +65,7 @@ var allMetricGroups = map[kubelet.MetricGroup]bool{
 }
 
 func TestScraper(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 	}
@@ -185,6 +190,7 @@ func TestScraperWithCPUUsageScrapeBasedSecondScrape(t *testing.T) {
 }
 
 func TestScraperWithSystemContainerMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 	}
@@ -223,6 +229,7 @@ func TestScraperWithSystemContainerMetrics(t *testing.T) {
 }
 
 func TestScraperWithEphemeralStorageMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 	}
@@ -258,6 +265,7 @@ func TestScraperWithEphemeralStorageMetrics(t *testing.T) {
 }
 
 func TestScraperWithNodeFilesystemInodeMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 	}
@@ -293,7 +301,45 @@ func TestScraperWithNodeFilesystemInodeMetrics(t *testing.T) {
 		pmetrictest.IgnoreMetricsOrder()))
 }
 
+func TestScraperWithRlimitMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	metricsConfig := metadata.NewDefaultMetricsBuilderConfig()
+	metricsConfig.Metrics.K8sNodePidUsage.Enabled = true
+	metricsConfig.Metrics.K8sNodePidLimit.Enabled = true
+
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metricsConfig,
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+2, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_rlimit_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
 func TestScraperWithInterfacesMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 		allNetworkInterfaces: map[kubelet.MetricGroup]bool{
@@ -330,6 +376,7 @@ func TestScraperWithInterfacesMetrics(t *testing.T) {
 }
 
 func TestScraperWithCPUNodeUtilization(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	watcherStarted := make(chan struct{})
 	// Create the fake client.
 	client := fake.NewClientset()
@@ -488,6 +535,7 @@ func TestScraperWithMemoryNodeUtilization(t *testing.T) {
 }
 
 func TestScraperWithMetadata(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	tests := []struct {
 		name           string
 		metadataLabels []kubelet.MetadataLabel
@@ -555,6 +603,7 @@ func TestScraperWithMetadata(t *testing.T) {
 }
 
 func TestScraperWithPercentMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: map[kubelet.MetricGroup]bool{
 			kubelet.ContainerMetricGroup: true,
@@ -737,6 +786,7 @@ func TestScraperWithPercentMetrics(t *testing.T) {
 }
 
 func TestScraperWithMetricGroups(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	tests := []struct {
 		name         string
 		metricGroups map[kubelet.MetricGroup]bool
@@ -839,30 +889,19 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 			k8sAPIClient: fake.NewClientset(getValidMockedObjects()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 				"volume_claim_3": {
-					name: "coredns-token-dzc5t",
-					typ:  "glusterfs",
-					labels: map[string]string{
-						"glusterfs.endpoints.name": "endpoints_name",
-						"glusterfs.path":           "path",
-					},
+					name:   "coredns-token-dzc5t",
+					typ:    "glusterfs",
+					labels: map[string]string{},
 				},
 			},
 			dataLen: numVolumes,
@@ -883,22 +922,14 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 			k8sAPIClient: fake.NewClientset(getMockedObjectsWithEmptyVolumeName()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 			},
 			// Two of mocked volumes are invalid and do not match any of volumes in
@@ -914,22 +945,14 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 			k8sAPIClient: fake.NewClientset(getMockedObjectsWithNonExistentVolumeName()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 			},
 			// Two of mocked volumes are invalid and do not match any of volumes in
@@ -949,12 +972,6 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mbc := metadata.NewDefaultMetricsBuilderConfig()
-			mbc.ResourceAttributes.AwsVolumeID.Enabled = true
-			mbc.ResourceAttributes.FsType.Enabled = true
-			mbc.ResourceAttributes.GcePdName.Enabled = true
-			mbc.ResourceAttributes.GlusterfsEndpointsName.Enabled = true
-			mbc.ResourceAttributes.GlusterfsPath.Enabled = true
-			mbc.ResourceAttributes.Partition.Enabled = true
 
 			r, err := newKubeletScraper(
 				&fakeRestClient{},
@@ -1102,4 +1119,53 @@ func (f *fakeRestClient) Pods() ([]byte, error) {
 		return nil, errors.New("")
 	}
 	return os.ReadFile("testdata/pods.json")
+}
+
+func TestScraperNodeInfoFollowsNodeUpdates(t *testing.T) {
+	watcherStarted := make(chan struct{})
+	var watcherStartedOnce sync.Once
+	client := fake.NewClientset()
+	client.PrependWatchReactor("*", func(action clienttesting.Action) (handled bool, ret watch.Interface, err error) {
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		if err != nil {
+			return false, nil, err
+		}
+		// The informer may re-watch; only signal the first start.
+		watcherStartedOnce.Do(func() { close(watcherStarted) })
+		return true, w, nil
+	})
+
+	const nodeName = "worker-42"
+	ks := &kubeletScraper{
+		logger:       zap.NewNop(),
+		nodeInformer: k8sconfig.NewNodeSharedInformer(client, nodeName, 5*time.Minute),
+		stopCh:       make(chan struct{}),
+		nodeInfo:     &kubelet.NodeInfo{},
+	}
+	require.NoError(t, ks.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ks.shutdown(t.Context())) }()
+
+	select {
+	case <-watcherStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("node watcher did not start")
+	}
+	node := getNodeWithCPUCapacity(nodeName, 8)
+	_, err := client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.InDelta(c, 8.0, ks.node().CPUCapacity, 0)
+	}, 10*time.Second, 100*time.Millisecond, "node add not reflected in node info")
+
+	// Simulate a node resize: capacity changes must be picked up by the update handler.
+	updated := node.DeepCopy()
+	updated.Status.Capacity["cpu"] = resource.MustParse("16")
+	updated.Status.Capacity["memory"] = resource.MustParse("32Gi")
+	_, err = client.CoreV1().Nodes().Update(t.Context(), updated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		n := ks.node()
+		assert.InDelta(c, 16.0, n.CPUCapacity, 0)
+		assert.InDelta(c, float64(32*1024*1024*1024), n.MemoryCapacity, 0)
+	}, 10*time.Second, 100*time.Millisecond, "node update not reflected in node info")
 }

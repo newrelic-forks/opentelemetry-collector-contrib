@@ -46,6 +46,17 @@ Collecting query samples requires the `performance_schema` to be enabled:
 GRANT SELECT ON performance_schema.* TO <your-user>@'%';
 ```
 
+Collecting disabled-by-default InnoDB redo-log LSN and checkpoint-age metrics requires
+MySQL 8.0.11 or later. For MySQL 8.0.11 through 8.0.29, grant the receiver user
+`SELECT` on `performance_schema` and the `BACKUP_ADMIN` dynamic privilege:
+
+```sql
+GRANT SELECT ON performance_schema.* TO '<your-user>'@'%';
+GRANT BACKUP_ADMIN ON *.* TO '<your-user>'@'%';
+```
+
+MySQL 8.0.30 and later versions do not require `BACKUP_ADMIN` for these metrics.
+
 ## Configuration
 
 
@@ -123,6 +134,30 @@ receivers:
 ```
 
 The full list of settings exposed for this receiver are documented in [config.go](./config.go) with detailed sample configurations in [testdata/config.yaml](./testdata/config.yaml).
+
+### Resource attributes
+
+The receiver reports the network location of the monitored instance as the `server.address` and
+`server.port` resource attributes.
+
+When `endpoint` is a loopback address (for example `localhost:3306` or `127.0.0.1:3306`),
+`server.address` reports the host name of the machine running the collector rather than the
+configured host. A loopback endpoint is only reachable when the instance is co-located with the
+collector, so the collector host's name is the instance's real network identity; reported verbatim,
+every monitored host would emit the same address. A non-loopback endpoint is reported as configured.
+With `transport: unix`, `server.address` is the socket path and `server.port` is not reported.
+
+Both attributes are enabled by default and can be turned off individually:
+
+```yaml
+receivers:
+  nrmysql:
+    resource_attributes:
+      server.address:
+        enabled: false
+      server.port:
+        enabled: false
+```
 
 ## Metrics
 
@@ -213,6 +248,61 @@ to recover the original plan object (e.g. `JSON.parse(value)[0]`). An empty plan
 explainable, `EXPLAIN` failed, etc.) is left as `""`, never wrapped to `"[]"`, so absence of a
 plan is still distinguishable from an empty array of plans.
 
+### Splitting the execution plan onto its own event
+
+`db.server.top_query` and `db.server.query_sample` each carry the statement's execution plan in their
+`mysql.query_plan` attribute. The plan is the output of `EXPLAIN FORMAT=json`, a nested document with
+one object per table access, so it can dominate the record it travels on.
+
+Enabling `db.server.query_plan` reports the plan on a record of its own, where it can be filtered,
+routed or dropped independently of the query statistics and the session activity, and where an
+oversized plan does not take those with it when a batcher splits by size.
+
+It is disabled by default. It reports plans that `db.server.top_query` and `db.server.query_sample`
+already collect, so it adds no queries and needs no grants of its own, and enabling it without either
+of those events is a configuration error. Each of them contributes plans only while it is itself
+enabled.
+
+```yaml
+events:
+  db.server.top_query:
+    enabled: true
+  db.server.query_sample:
+    enabled: true
+  db.server.query_plan:   # both events above lose their mysql.query_plan
+    enabled: true
+```
+
+Both source events are then emitted **without** their `mysql.query_plan` attribute, and the plan is
+reported on `db.server.query_plan`, joined back via `mysql.query_plan.hash` and `db.namespace`. A
+statement with no plan available produces no record. The plan is the value the source events
+would otherwise carry: obtained according to
+[`explain_mode`](#explain_mode-collecting-plans-for-write-statements) and wrapped in a one-element
+JSON array as described above.
+
+`mysql.query_plan.source` holds the name of the event each plan was reported for, so one literal
+matches both the attribute and the record's event name in a routing rule, and plans from one source
+can be routed or dropped without touching the other. The two differ in cadence and volume: top query
+plans follow `top_query_collection.collection_interval` and are bounded by `top_query_count`, while
+sample plans follow the receiver's `collection_interval`.
+
+Several sessions can be running one statement when a sample scrape fires, and they share a plan, so
+sample plans are reported once per scrape rather than once per sample. Plans are identified by
+`db.namespace` and `mysql.query_plan.hash`, which means:
+
+- One digest executed in several databases produces one record per database, since the plan is
+  collected per database. `performance_schema.events_statements_summary_by_digest` is keyed on schema
+  and digest, so such a digest also produces one `db.server.top_query` record per database, and
+  `db.namespace` is what pairs each of those with its own plan.
+- `db.server.top_query` reports the database as the `schema_name` the statement was summarized under,
+  while `db.server.query_sample` reports the session's current database. For one statement these can
+  differ, so the same plan can appear under two `db.namespace` values across the two events.
+
+On MySQL 5.7 and MariaDB there is no `query_sample_text` to explain, so `db.server.top_query` has no
+plan to report on those versions (see the table under [Supported database
+versions](#supported-database-versions)) and enabling `db.server.query_plan` there reports sample
+plans only.
+
 ### MySQL Requirements to enable log collection
 
 | Parameter                                | Value                            | Description                                         |
@@ -270,37 +360,39 @@ current one on a row lock — a session can have more than one concurrent InnoDB
 (e.g. two transactions each holding a `FOR SHARE` lock on the same row), so this is a list, not a
 single ID:
 
-- `mysql.blocking.blockers` — a JSON array of `{thread_id, session_id}` tuples, one per concurrent
-  blocker, ordered oldest-blocking-transaction-first (element `[0]` is the most likely root cause).
-  This ordering is enforced by the receiver itself in Go, not by SQL — MySQL's `JSON_ARRAYAGG`
-  element order is unspecified and was confirmed live to not reliably reflect the query's
-  `ORDER BY`. `thread_id` is the blocker's `performance_schema.threads.THREAD_ID` (same ID space as
+- `mysql.blocking.blocker.details` — a JSON array of `{thread_id, session_id}` tuples, one per concurrent
+  blocker, in no guaranteed order (whatever the underlying `data_lock_waits` read returns; the
+  oldest-transaction-first ordering was dropped because it required the global `PROCESS`
+  privilege). `thread_id` is the blocker's `performance_schema.threads.THREAD_ID` (same ID space as
   `mysql.threads.thread_id` elsewhere on this event); `session_id` is the blocker's
   `PROCESSLIST_ID` (same ID space as `mysql.session.id` — the connection ID actually visible via
   `SHOW PROCESSLIST` / `information_schema.PROCESSLIST`; prefer it over `thread_id` when displaying
   "blocked by session X" to a user) and is `null` when that blocker's `PROCESSLIST_ID` couldn't be
-  resolved (e.g. it disconnected between reads). `"[]"` when the session is not currently blocked.
+  resolved (e.g. it disconnected between reads). `"[]"` when the session is measured and not
+  currently blocked; empty string when blocking isn't measurable on this engine/version (MariaDB,
+  MySQL <8.0.11), which stays distinguishable from `"[]"`.
 - `mysql.blocking.blocker.count` — the number of concurrent blockers, derived from
-  `mysql.blocking.blockers`'s array length. `0` when the session is not currently blocked. **Use
+  `mysql.blocking.blocker.details`'s array length. `0` when the session is not currently blocked (also `0`
+  where blocking isn't measured — check `mysql.blocking.blocker.details` to tell the two apart). **Use
   this, not a value from the array, for any NRQL-side filter, facet, or alert threshold** — NRQL has
   no native JSON array-length function, so `mysql.blocking.blocker.count > 0` is the "is this
   session blocked" gate.
 
 There are no separate `mysql.blocking.blocker.thread_id`/`.session_id` scalar attributes — an
 earlier iteration of this feature shipped them (sourced from element `[0]`), but they were removed
-as redundant with parsing `mysql.blocking.blockers` directly, which a dashboard/frontend can already
+as redundant with parsing `mysql.blocking.blocker.details` directly, which a dashboard/frontend can already
 do for per-row display. Any dashboard widget still filtering on the old
 `mysql.blocking.blocker.thread_id > 0` pattern needs to be rewritten to
 `mysql.blocking.blocker.count > 0`.
 
 Every blocker is resolved via a single correlated subquery against
-`performance_schema.data_lock_waits` (MySQL 8.0+), joined back to `performance_schema.threads` for
-the `PROCESSLIST_ID` and `information_schema.INNODB_TRX` for the ordering. No additional grants
+`performance_schema.data_lock_waits` (MySQL 8.0.11+ only), joined back to `performance_schema.threads`
+for the `PROCESSLIST_ID`. No additional grants
 beyond the standard `SELECT ON performance_schema.*` are required.
 
 ### Client program name
 
-`db.server.query_sample` carries `mysql.session.client_name` — the client driver's self-reported
+`db.server.query_sample` carries `mysql.client.name` — the client driver's self-reported
 identity, sourced from `performance_schema.session_connect_attrs` (`ATTR_NAME = '_client_name'`),
 e.g. `"MySQL Connector/J"` or `"libmysql"`. This is MySQL's closest equivalent to SQL Server's
 `client.app.name` / Oracle's `program`.
@@ -315,9 +407,9 @@ building a dashboard that depends on it (e.g. faceting sessions by program) as a
 A few attributes worth calling out explicitly since they're easy to miss in `metadata.yaml`'s
 flat attribute list:
 
-- `mysql.events_statements_summary_by_digest.sum_rows_examined` /
-  `.sum_rows_sent` (on `db.server.top_query`) — diffed per scrape cycle with the same
-  `cacheAndDiff` primitive already used for `count_star`, so `sum_rows_examined / count_star`
+- `mysql.events_statements_summary_by_digest.examined_rows` /
+  `.returned_rows` (on `db.server.top_query`) — diffed per scrape cycle with the same
+  `cacheAndDiff` primitive already used for `count_star`, so `examined_rows / count_star`
   gives a meaningful **per-execution average rows examined**, not a raw cumulative total. This is
   a row *count*, not a page/buffer-fetch count — it is **not** logical reads, and shouldn't be
   labeled as such in any dashboard that shows it alongside other engines' logical-reads column.
@@ -352,4 +444,4 @@ Performance Schema uses for "elapsed time of an instrumented event," inherited f
 wait-instrument tables where "wait" did mean blocking; at the statement level it means duration.
 `mysql.events_waits_current.timer_wait` is the one field that *is* a genuine, distinct wait/block
 duration (sourced from `performance_schema.events_waits_current`, not the statement timer) — pair
-it with `mysql.wait_event` (and `mysql.wait_event_type`) if you need to show what a session is currently blocked on.
+it with `mysql.wait_event.name` (and `mysql.wait_event.type`) if you need to show what a session is currently blocked on.

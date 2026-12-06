@@ -6,9 +6,17 @@ import (
 	"go.opentelemetry.io/collector/featuregate"
 )
 
+var ReceiverKubeletStatsCPUUtilizationRoundingFeatureGate = featuregate.GlobalRegistry().MustRegister(
+	"receiver.kubelet_stats.cpuUtilizationRounding",
+	featuregate.StageAlpha,
+	featuregate.WithRegisterDescription("When enabled, the pod and container cpu utilization metrics (*.cpu.node.utilization, *.cpu_limit_utilization and *.cpu_request_utilization) are computed from integer nanocore values and rounded to the number of significant digits justified by the inputs, removing float64 artifacts from the emitted values."),
+	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/47988"),
+	featuregate.WithRegisterFromVersion("v0.165.0"),
+)
+
 var ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate = featuregate.GlobalRegistry().MustRegister(
 	"receiver.kubeletstats.cpuUsageScrapeBased",
-	featuregate.StageAlpha,
+	featuregate.StageBeta,
 	featuregate.WithRegisterDescription("When enabled, container.cpu.usage, k8s.pod.cpu.usage and k8s.node.cpu.usage (and the cpu utilization metrics derived from them) are calculated by the receiver as the rate of the corresponding *.cpu.time counter between consecutive scrapes, instead of being read directly from the kubelet's UsageNanoCores value."),
 	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/49477"),
 	featuregate.WithRegisterFromVersion("v0.156.0"),

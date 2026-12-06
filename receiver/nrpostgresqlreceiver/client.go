@@ -25,9 +25,7 @@ import (
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrpostgresqlreceiver/internal/metadata"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/config/configtls"
-	"go.opentelemetry.io/otel/propagation"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
-	"go.opentelemetry.io/otel/trace"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
 
@@ -35,6 +33,10 @@ import (
 )
 
 const querySampleTraceContextKey = "_otel_trace_context"
+
+// detachedCleanupTimeout bounds the best-effort DEALLOCATE PREPARE cleanup in
+// explainQuery so a truly unresponsive backend can't hang cleanup forever.
+const detachedCleanupTimeout = 5 * time.Second
 
 // Row-attribute keys carrying comment tags, nr_service_guid, and the normalized-query hash to scraper.go.
 const (
@@ -85,7 +87,7 @@ type client interface {
 	getVersion(ctx context.Context) (string, error)
 	getQuerySamples(ctx context.Context, limit int64, newestQueryTimestamp float64, excludedDatabases, allowedCommentKeys []string, logger *zap.Logger) ([]map[string]any, float64, error)
 	getTopQuery(ctx context.Context, limit int64, excludedDatabases, allowedCommentKeys []string, logger *zap.Logger) ([]map[string]any, error)
-	explainQuery(query, queryID, explainFunction string, logger *zap.Logger) (string, error)
+	explainQuery(ctx context.Context, query, queryID, explainFunction string, logger *zap.Logger) (string, error)
 	probeExplainFunction(ctx context.Context, quotedFunctionName string) error
 }
 
@@ -390,7 +392,7 @@ func withinAnySpan(spans [][2]int, offset int) bool {
 }
 
 // explainQuery implements client.
-func (c *postgreSQLClient) explainQuery(query, queryID, explainFunction string, logger *zap.Logger) (string, error) {
+func (c *postgreSQLClient) explainQuery(ctx context.Context, query, queryID, explainFunction string, logger *zap.Logger) (string, error) {
 	// Check if the query is explainable before attempting EXPLAIN
 	if !isExplainableQuery(query) {
 		logger.Debug("skipping EXPLAIN for non-explainable query", zap.String("queryID", queryID))
@@ -400,16 +402,16 @@ func (c *postgreSQLClient) explainQuery(query, queryID, explainFunction string, 
 	query = repairNormalizedQuery(query)
 
 	if explainFunction != "" {
-		return c.explainQueryViaFunction(query, queryID, explainFunction, logger)
+		return c.explainQueryViaFunction(ctx, query, queryID, explainFunction, logger)
 	}
 
-	return c.explainQueryInline(query, queryID, logger)
+	return c.explainQueryInline(ctx, query, queryID, logger)
 }
 
 // explainQueryViaFunction runs EXPLAIN through a DBA-provisioned SECURITY DEFINER helper function.
 // Requires PostgreSQL 12+, same as explainQueryInline.
-func (c *postgreSQLClient) explainQueryViaFunction(query, queryID, explainFunction string, logger *zap.Logger) (string, error) {
-	supported, err := c.supportsPlanCacheMode(queryID, logger)
+func (c *postgreSQLClient) explainQueryViaFunction(ctx context.Context, query, queryID, explainFunction string, logger *zap.Logger) (string, error) {
+	supported, err := c.supportsPlanCacheMode(ctx, queryID, logger)
 	if err != nil {
 		return "", err
 	}
@@ -420,7 +422,7 @@ func (c *postgreSQLClient) explainQueryViaFunction(query, queryID, explainFuncti
 	sql := fmt.Sprintf("SELECT %s($1)", explainFunction)
 	wrappedDb := sqlquery.NewDbClient(sqlquery.DbWrapper{Db: c.client}, sql, logger, sqlquery.TelemetryConfig{})
 
-	result, err := wrappedDb.QueryRows(context.Background(), query)
+	result, err := wrappedDb.QueryRows(ctx, query)
 	if err != nil {
 		logger.Error("failed to explain statement via function", zap.Error(err), zap.String("queryID", queryID))
 		return "", err
@@ -450,8 +452,8 @@ const minPlanCacheModeVersion = 12
 
 // supportsPlanCacheMode reports whether the server supports plan_cache_mode (PostgreSQL 12+).
 // A false, nil-error return means "skip EXPLAIN for this query", not a failure.
-func (c *postgreSQLClient) supportsPlanCacheMode(queryID string, logger *zap.Logger) (bool, error) {
-	version, err := c.getVersion(context.Background())
+func (c *postgreSQLClient) supportsPlanCacheMode(ctx context.Context, queryID string, logger *zap.Logger) (bool, error) {
+	version, err := c.getVersion(ctx)
 	if err != nil {
 		logger.Error("failed to determine PostgreSQL version for EXPLAIN", zap.Error(err), zap.String("queryID", queryID))
 		return false, err
@@ -471,8 +473,8 @@ func (c *postgreSQLClient) supportsPlanCacheMode(queryID string, logger *zap.Log
 
 // explainQueryInline runs EXPLAIN directly as the monitoring user (PREPARE/EXPLAIN EXECUTE/DEALLOCATE).
 // Param count comes from pg_prepared_statements, not text counting, since "$1" can repeat.
-func (c *postgreSQLClient) explainQueryInline(query, queryID string, logger *zap.Logger) (string, error) {
-	supported, err := c.supportsPlanCacheMode(queryID, logger)
+func (c *postgreSQLClient) explainQueryInline(ctx context.Context, query, queryID string, logger *zap.Logger) (string, error) {
+	supported, err := c.supportsPlanCacheMode(ctx, queryID, logger)
 	if err != nil {
 		return "", err
 	}
@@ -483,7 +485,7 @@ func (c *postgreSQLClient) explainQueryInline(query, queryID string, logger *zap
 	normalizedQueryID := strings.ReplaceAll(queryID, "-", "_")
 
 	// PREPARE is session-scoped, so PREPARE/lookup/EXPLAIN/DEALLOCATE must share one connection.
-	conn, err := c.client.Conn(context.Background())
+	conn, err := c.client.Conn(ctx)
 	if err != nil {
 		logger.Error("failed to obtain a dedicated connection for EXPLAIN", zap.Error(err), zap.String("queryID", queryID))
 		return "", err
@@ -491,14 +493,16 @@ func (c *postgreSQLClient) explainQueryInline(query, queryID string, logger *zap
 	defer conn.Close()
 
 	defer func() {
-		_, _ = conn.ExecContext(context.Background(), fmt.Sprintf("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_%s", normalizedQueryID))
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedCleanupTimeout)
+		defer cancel()
+		_, _ = conn.ExecContext(cleanupCtx, fmt.Sprintf("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_%s", normalizedQueryID))
 	}()
 
 	setPlanCacheMode := "/* otel-collector-ignore */ SET plan_cache_mode = force_generic_plan;"
 	prepareStatement := fmt.Sprintf("PREPARE otel_%s AS %s;", normalizedQueryID, query)
 
 	prepareDb := sqlquery.NewDbClient(sqlquery.ConnWrapper{Conn: conn}, setPlanCacheMode+prepareStatement, logger, sqlquery.TelemetryConfig{})
-	if _, err = prepareDb.QueryRows(context.Background()); err != nil {
+	if _, err = prepareDb.QueryRows(ctx); err != nil {
 		logger.Error("failed to prepare statement for EXPLAIN", zap.Error(err), zap.String("queryID", queryID))
 		return "", err
 	}
@@ -508,7 +512,7 @@ func (c *postgreSQLClient) explainQueryInline(query, queryID string, logger *zap
 		normalizedQueryID,
 	)
 	paramCountDb := sqlquery.NewDbClient(sqlquery.ConnWrapper{Conn: conn}, paramCountSQL, logger, sqlquery.TelemetryConfig{})
-	paramCountResult, err := paramCountDb.QueryRows(context.Background())
+	paramCountResult, err := paramCountDb.QueryRows(ctx)
 	if err != nil {
 		logger.Error("failed to look up prepared statement parameter count", zap.Error(err), zap.String("queryID", queryID))
 		return "", err
@@ -535,7 +539,7 @@ func (c *postgreSQLClient) explainQueryInline(query, queryID string, logger *zap
 	explainStatement := fmt.Sprintf("EXPLAIN(FORMAT JSON) EXECUTE otel_%s%s;", normalizedQueryID, nullsString)
 
 	explainDb := sqlquery.NewDbClient(sqlquery.ConnWrapper{Conn: conn}, explainStatement, logger, sqlquery.TelemetryConfig{})
-	result, err := explainDb.QueryRows(context.Background())
+	result, err := explainDb.QueryRows(ctx)
 	if err != nil {
 		logger.Error("failed to explain statement", zap.Error(err))
 		return "", err
@@ -938,6 +942,8 @@ type tableStats struct {
 func (c *postgreSQLClient) getDatabaseTableMetrics(ctx context.Context, db string) (map[tableIdentifier]tableStats, error) {
 	// explicitly ignore the relations which have an active `AccessExclusiveLock`
 	// this is to prevent the current query's `AccessShareLock` from getting stalled
+	// table_size is -1 when the table is dropped after its stats row is read, as the
+	// size function then returns NULL; the scraper skips the size for that row only
 	query := `SELECT
     s.schemaname AS schema,
     s.relname AS table,
@@ -948,7 +954,7 @@ func (c *postgreSQLClient) getDatabaseTableMetrics(ctx context.Context, db strin
     s.n_tup_del AS del,
     s.n_tup_hot_upd AS hot_upd,
     s.seq_scan AS seq_scans,
-    pg_total_relation_size(s.relid) AS table_size,
+    coalesce(pg_total_relation_size(s.relid), -1) AS table_size,
     s.vacuum_count
 FROM pg_stat_user_tables s
 LEFT JOIN (
@@ -966,6 +972,7 @@ WHERE l.relation IS NULL;`
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var schema, table string
 		var live, dead, ins, upd, del, hotUpd, seqScans, tableSize, vacuumCount int64
@@ -989,7 +996,7 @@ WHERE l.relation IS NULL;`
 			vacuumCount: vacuumCount,
 		}
 	}
-	return ts, errors
+	return ts, multierr.Append(errors, rows.Err())
 }
 
 // getTableCount is a cheap COUNT(*) alternative to getDatabaseTableMetrics;
@@ -1060,6 +1067,7 @@ func (c *postgreSQLClient) getBlocksReadByTable(ctx context.Context, db string) 
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var schema, table string
 		var heapRead, heapHit, idxRead, idxHit, toastRead, toastHit, tidxRead, tidxHit int64
@@ -1082,7 +1090,7 @@ func (c *postgreSQLClient) getBlocksReadByTable(ctx context.Context, db string) 
 			tidxHit:   tidxHit,
 		}
 	}
-	return tios, errors
+	return tios, multierr.Append(errors, rows.Err())
 }
 
 type indexStat struct {
@@ -1097,8 +1105,10 @@ type indexStat struct {
 func (c *postgreSQLClient) getIndexStats(ctx context.Context, database string) (map[indexIdentifer]indexStat, error) {
 	// explicitly ignore indexes which have an active `AccessExclusiveLock`
 	// this is to prevent the current query's `AccessShareLock` from getting stalled
+	// index_size is -1 when the index is dropped after its stats row is read, as the
+	// size function then returns NULL; the scraper skips the size for that row only
 	query := `SELECT schemaname, relname, indexrelname,
-	pg_relation_size(indexrelid) AS index_size,
+	coalesce(pg_relation_size(indexrelid), -1) AS index_size,
 	idx_scan
 	FROM pg_stat_user_indexes s
 	LEFT JOIN (
@@ -1138,6 +1148,7 @@ func (c *postgreSQLClient) getIndexStats(ctx context.Context, database string) (
 			scans:    indexScans,
 		}
 	}
+	errs = append(errs, rows.Err())
 	return stats, multierr.Combine(errs...)
 }
 
@@ -1538,8 +1549,17 @@ func (c *postgreSQLClient) getVersion(ctx context.Context) (string, error) {
 	query := "SHOW server_version;"
 	row := c.client.QueryRowContext(ctx, query)
 	var version string
-	err := row.Scan(&version)
-	return version, err
+	if err := row.Scan(&version); err != nil {
+		return "", err
+	}
+	// SHOW server_version includes a packaging suffix on Debian/pgdg builds
+	// e.g. "17.2 (Debian 17.2-1.pgdg120+1)". Take only the leading token so
+	// db.system.version is consistent across packaging variants.
+	fields := strings.Fields(version)
+	if len(fields) == 0 {
+		return "", errors.New("empty server version")
+	}
+	return fields[0], nil
 }
 
 func parseMajorVersion(ver string) (int, error) {
@@ -1618,7 +1638,6 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 
 	errs := make([]error, 0)
 	finalAttributes := make([]map[string]any, 0)
-	propagator := propagation.TraceContext{}
 	for _, row := range rows {
 		if row[querySampleColumnQuery] == insufficientPrivilegeQuerySampleText {
 			logger.Warn("skipping query sample due to insufficient privileges")
@@ -1626,7 +1645,6 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 			continue
 		}
 		currentAttributes := make(map[string]any)
-		var traceCtx context.Context
 		querySampleSimpleColumns := []string{
 			querySampleColumnClientHostname,
 			querySampleColumnBackendStart,
@@ -1636,6 +1654,7 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 			querySampleColumnQueryID,
 			querySampleColumnState,
 			querySampleColumnApplicationName,
+			querySampleColumnBackendType,
 			querySampleColumnBlockingPIDs,
 			querySampleColumnBlockingStartTime,
 			querySampleColumnBlockingLockMode,
@@ -1646,20 +1665,9 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 
 		for _, col := range querySampleSimpleColumns {
 			currentAttributes[dbAttributePrefix+col] = row[col]
-			if col == querySampleColumnApplicationName && row[col] != "" {
-				// Use a background context so we don't accidentally inherit cancellation or span context
-				// from the scrape context; the only trace linkage should come from the extracted traceparent.
-				ctxFromQuery := propagator.Extract(context.Background(), propagation.MapCarrier{
-					traceparentCarrierKey: row[col],
-				})
-
-				if trace.SpanContextFromContext(ctxFromQuery).IsValid() {
-					traceCtx = ctxFromQuery
-				}
-			}
 		}
 
-		if traceCtx != nil {
+		if traceCtx := querySampleTraceContext(row[querySampleColumnApplicationName], row[querySampleColumnQuery]); traceCtx != nil {
 			currentAttributes[querySampleTraceContextKey] = traceCtx
 		}
 
@@ -1728,14 +1736,14 @@ func (c *postgreSQLClient) getQuerySamples(ctx context.Context, limit int64, new
 		_, normalizedHashVal := sqlnormalizer.NormalizeSQLAndHash(obfuscated)
 
 		currentAttributes[dbAttributePrefix+querySampleColumnPID] = pid
-		currentAttributes[string(semconv.NetworkPeerPortKey)] = clientPort
-		currentAttributes[string(semconv.NetworkPeerAddressKey)] = row[querySampleColumnClientAddr]
-		currentAttributes[string(semconv.DBQueryTextKey)] = obfuscated
+		currentAttributes[string(conventions.NetworkPeerPortKey)] = clientPort
+		currentAttributes[string(conventions.NetworkPeerAddressKey)] = row[querySampleColumnClientAddr]
+		currentAttributes[string(conventions.DBQueryTextKey)] = obfuscated
 		currentAttributes[dbQueryCommentTagsAttributeKey] = dbSQLCommentsVal
 		currentAttributes[dbQueryCommentTagsNrServiceGUIDAttributeKey] = nrServiceGUIDVal
 		currentAttributes[dbQueryTextNormalizedHashAttributeKey] = normalizedHashVal
-		currentAttributes[string(semconv.DBNamespaceKey)] = row[querySampleColumnDatname]
-		currentAttributes[string(semconv.UserNameKey)] = row[querySampleColumnUsename]
+		currentAttributes[string(conventions.DBNamespaceKey)] = row[querySampleColumnDatname]
+		currentAttributes[string(conventions.UserNameKey)] = row[querySampleColumnUsename]
 		currentAttributes[postgresqlTotalExecTimeAttributeName] = duration
 		currentAttributes[dbAttributePrefix+querySampleColumnBlockingWaitDuration] = blockingWaitDuration
 		currentAttributes[dbAttributePrefix+querySampleColumnSessionDuration] = sessionDuration
@@ -1806,8 +1814,8 @@ func (c *postgreSQLClient) getTopQuery(ctx context.Context, limit int64, exclude
 
 	for _, row := range rows {
 		hasConvention := map[string]string{
-			"datname": string(semconv.DBNamespaceKey),
-			"query":   string(semconv.DBQueryTextKey),
+			"datname": string(conventions.DBNamespaceKey),
+			"query":   string(conventions.DBQueryTextKey),
 		}
 
 		needConversion := map[string]func(string, string, *zap.Logger) (any, error){

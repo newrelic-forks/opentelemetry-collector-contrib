@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-version"
-	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 )
 
@@ -34,6 +34,27 @@ const (
 // minMySQLReplicaStatusVersion is the MySQL version at which SHOW REPLICA STATUS
 // replaced SHOW SLAVE STATUS. Initialized at package load; panics on bad literal.
 var minMySQLReplicaStatusVersion = version.Must(version.NewVersion("8.0.22"))
+
+// minMySQLPerfSchemaLogStatusVersion is the MySQL version at which
+// performance_schema.log_status was introduced.
+var minMySQLPerfSchemaLogStatusVersion = version.Must(version.NewVersion("8.0.11"))
+
+// minMySQLGlobalStatusRedoLogVersion is the MySQL version at which the
+// structured InnoDB redo-log status variables were added to SHOW GLOBAL STATUS.
+var minMySQLGlobalStatusRedoLogVersion = version.Must(version.NewVersion("8.0.30"))
+
+// minMySQLDataLockWaitsVersion is the first GA MySQL version with
+// performance_schema.data_lock_waits (8.0.11). Absent on MySQL <8.0.11 and all
+// MariaDB versions.
+var minMySQLDataLockWaitsVersion = version.Must(version.NewVersion("8.0.11"))
+
+type innodbRedoLogStatsSource int
+
+const (
+	innodbRedoLogStatsSourceUnsupported innodbRedoLogStatsSource = iota
+	innodbRedoLogStatsSourceGlobalStatus
+	innodbRedoLogStatsSourceLogStatus
+)
 
 // dbVersion holds the parsed database version and product identity.
 // Capability predicates keep version-specific branching out of callers.
@@ -109,13 +130,60 @@ func (v dbVersion) supportsProcesslist() bool {
 	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLReplicaStatusVersion)
 }
 
+// supportsDataLockWaits reports whether performance_schema.data_lock_waits is
+// available (MySQL 8.0.11+ only, never on MariaDB). This gates the
+// mysql.blocking.blocker.details/blocker.count attributes on
+// db.server.query_sample: on MySQL <8.0.11 and all MariaDB versions,
+// identifying a blocking session's thread/session ID requires
+// information_schema.INNODB_TRX/INNODB_LOCK_WAITS, both of which require the
+// global PROCESS privilege (confirmed via live testing against MySQL 5.7.44
+// and MariaDB 10.5.29) -- the same class of dependency this receiver already
+// avoids for data_lock_waits itself. Rather than reintroduce that failure
+// mode for unprivileged monitoring users, blocker.details reports an empty
+// string ("not measured") and blocker.count reports 0 on those versions.
+func (v dbVersion) supportsDataLockWaits() bool {
+	if !v.isValid() {
+		return false
+	}
+	if v.product == dbProductMariaDB {
+		return false
+	}
+	return !v.version.LessThan(minMySQLDataLockWaitsVersion)
+}
+
+func (v dbVersion) supportsInnodbRedoLogStats() bool {
+	return v.innodbRedoLogStatsSource() != innodbRedoLogStatsSourceUnsupported
+}
+
+func (v dbVersion) requiresBackupAdminForInnodbRedoLogStats() bool {
+	return v.innodbRedoLogStatsSource() == innodbRedoLogStatsSourceLogStatus
+}
+
+func (v dbVersion) innodbRedoLogStatsSource() innodbRedoLogStatsSource {
+	if !v.isValid() || v.product != dbProductMySQL {
+		return innodbRedoLogStatsSourceUnsupported
+	}
+	if !v.version.LessThan(minMySQLGlobalStatusRedoLogVersion) {
+		return innodbRedoLogStatsSourceGlobalStatus
+	}
+	if !v.version.LessThan(minMySQLPerfSchemaLogStatusVersion) {
+		return innodbRedoLogStatsSourceLogStatus
+	}
+	return innodbRedoLogStatsSourceUnsupported
+}
+
 type client interface {
 	Connect() error
+	checkDBAvailability() error
 	getDBVersion() dbVersion
 	getGlobalStats() (map[string]string, error)
 	getInnodbStats() (map[string]string, error)
 	getInnodbTransactionStats() (innodbTransactionStats, error)
+	getQueryExecutionTime() (float64, error)
+	getActiveSessionCount() (int64, error)
+	getInnodbRedoLogStatsFromLogStatus() (innodbRedoLogStats, error)
 	getTableStats() ([]tableStats, error)
+	getAutoIncrementStats() ([]autoIncrementStats, error)
 	getTableIoWaitsStats() ([]tableIoWaitsStats, error)
 	getIndexIoWaitsStats() ([]indexIoWaitsStats, error)
 	getStatementEventsStats() ([]statementEventStats, error)
@@ -127,7 +195,10 @@ type client interface {
 	getTopQueries(topN, lookback uint64, supportsSampleText bool) ([]topQuery, error)
 	// supportsProcesslist controls whether the performance_schema.processlist JOIN
 	// is included to populate client.port and network.peer.port (MySQL 8.0.22+).
-	getQuerySamples(limit uint64, supportsProcesslist bool) ([]querySample, error)
+	// supportsDataLockWaits controls whether mysql.blocking.blocker.details/
+	// blocker.count are populated from performance_schema.data_lock_waits
+	// (MySQL 8.0.11+ only).
+	getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error)
 	explainQuery(digestText, sampleStatement, schema, digest string, logger *zap.Logger) string
 	Close() error
 }
@@ -187,10 +258,25 @@ type tableStats struct {
 	indexLength      int64
 }
 
+type autoIncrementStats struct {
+	schema           string
+	table            string
+	column           string
+	currentValue     float64
+	maxValue         float64
+	utilizationRatio float64
+}
+
 type innodbTransactionStats struct {
 	historyListLength            int64
 	activeTransactions           int64
 	maxActiveTransactionDuration int64
+}
+
+type innodbRedoLogStats struct {
+	currentLSN    int64
+	checkpointLSN int64
+	checkpointAge int64
 }
 
 type statementEventStats struct {
@@ -340,13 +426,15 @@ type querySample struct {
 	// time) that changes only when a new statement begins on this thread.
 	// Used as a stable per-execution key, MySQL's analog of query_start.
 	statementTimerStart int64
-	// blockers is the raw "[{\"thread_id\":..,\"session_id\":..}, ...]" JSON
+	// blockerDetails is the raw "[{\"thread_id\":..,\"session_id\":..}, ...]" JSON
 	// array produced by querySample.tmpl — one entry per concurrent InnoDB
-	// row-lock blocker for this thread, "[]" when not blocked, unordered.
+	// row-lock blocker for this thread, unordered. "[]" when measured and not
+	// blocked, empty string when blocking isn't measurable on this
+	// engine/version (MariaDB, MySQL <8.0.11).
 	// NOT emitted verbatim: deriveBlockingCount in scraper.go normalizes it
 	// (malformed JSON -> "not blocked") and reads its length for
 	// mysql.blocking.blocker.count.
-	blockers string
+	blockerDetails string
 	// clientProgramName is the client driver's self-reported identity
 	// (session_connect_attrs, ATTR_NAME='_client_name'), e.g. "MySQL
 	// Connector/J" or "libmysql". Empty if the client reported no connect
@@ -402,6 +490,21 @@ func (c *mySQLClient) populateDBVersion() {
 	if dbVer, verErr := c.fetchDBVersion(); verErr == nil {
 		c.dbVersion = dbVer
 	}
+}
+
+func (c *mySQLClient) checkDBAvailability() error {
+	const healthCheckTimeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
+	defer cancel()
+
+	var result int
+	if err := c.client.QueryRowContext(ctx, "/* otel-collector-ignore */ SELECT 1 FROM DUAL").Scan(&result); err != nil {
+		return err
+	}
+	if result != 1 {
+		return fmt.Errorf("unexpected database availability query result: %d", result)
+	}
+	return nil
 }
 
 // fetchDBVersion queries the database for its version string and parses it
@@ -479,6 +582,32 @@ func (c *mySQLClient) getInnodbStats() (map[string]string, error) {
 	return query(*c, q)
 }
 
+// getQueryExecutionTime queries the db for cumulative SQL statement execution time in seconds.
+func (c *mySQLClient) getQueryExecutionTime() (float64, error) {
+	q := "SELECT COALESCE(SUM(SUM_TIMER_WAIT), 0) / 1000000000000.0 " +
+		"FROM performance_schema.events_statements_summary_by_digest"
+
+	var executionTime float64
+	err := c.client.QueryRow(q).Scan(&executionTime)
+	return executionTime, err
+}
+
+// getActiveSessionCount queries the db for the number of active sessions.
+func (c *mySQLClient) getActiveSessionCount() (int64, error) {
+	q := "/* otel-collector-ignore */ SELECT COUNT(*) " +
+		"FROM performance_schema.threads " +
+		"WHERE PROCESSLIST_STATE IS NOT NULL " +
+		"AND TRIM(PROCESSLIST_STATE) != '' " +
+		"AND PROCESSLIST_COMMAND NOT IN ('Sleep', 'Daemon') " +
+		"AND PROCESSLIST_ID != CONNECTION_ID() " +
+		"AND COALESCE(PROCESSLIST_INFO, '') != '' " +
+		"AND COALESCE(PROCESSLIST_INFO, '') NOT LIKE '/* otel-collector-ignore */%'"
+
+	var activeSessionCount int64
+	err := c.client.QueryRow(q).Scan(&activeSessionCount)
+	return activeSessionCount, err
+}
+
 // getInnodbTransactionStats queries the db for InnoDB transaction metrics.
 func (c *mySQLClient) getInnodbTransactionStats() (innodbTransactionStats, error) {
 	q := "SELECT " +
@@ -493,6 +622,31 @@ func (c *mySQLClient) getInnodbTransactionStats() (innodbTransactionStats, error
 		&stats.maxActiveTransactionDuration,
 	)
 	return stats, err
+}
+
+// getInnodbRedoLogStatsFromLogStatus queries performance_schema.log_status for
+// InnoDB redo log metrics on MySQL versions before the structured global status
+// variables were introduced.
+func (c *mySQLClient) getInnodbRedoLogStatsFromLogStatus() (innodbRedoLogStats, error) {
+	q := "SELECT " +
+		"CAST(JSON_UNQUOTE(JSON_EXTRACT(STORAGE_ENGINES, '$.InnoDB.LSN')) AS SIGNED), " +
+		"CAST(JSON_UNQUOTE(JSON_EXTRACT(STORAGE_ENGINES, '$.InnoDB.LSN_checkpoint')) AS SIGNED) " +
+		"FROM performance_schema.log_status"
+	var currentLSN, checkpointLSN sql.NullInt64
+	if err := c.client.QueryRow(q).Scan(&currentLSN, &checkpointLSN); err != nil {
+		return innodbRedoLogStats{}, err
+	}
+	if !currentLSN.Valid {
+		return innodbRedoLogStats{}, errors.New("missing InnoDB redo log current LSN in performance_schema.log_status")
+	}
+	if !checkpointLSN.Valid {
+		return innodbRedoLogStats{}, errors.New("missing InnoDB redo log checkpoint LSN in performance_schema.log_status")
+	}
+	return innodbRedoLogStats{
+		currentLSN:    currentLSN.Int64,
+		checkpointLSN: checkpointLSN.Int64,
+		checkpointAge: currentLSN.Int64 - checkpointLSN.Int64,
+	}, nil
 }
 
 // getTableStats queries the db for information_schema table size metrics.
@@ -519,6 +673,77 @@ func (c *mySQLClient) getTableStats() ([]tableStats, error) {
 			return nil, err
 		}
 		stats = append(stats, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return stats, nil
+}
+
+// autoIncrementColumnMaxValueCase picks the max value an auto_increment
+// column can hold, based on its integer type and whether it's unsigned.
+// https://dev.mysql.com/doc/refman/8.4/en/integer-types.html
+//
+// The BIGINT UNSIGNED max is cast to DECIMAL(20,0): on MySQL 5.7 the CASE's
+// result type is decided across all branches as a signed BIGINT, so the
+// literal 18446744073709551615 overflows and comes back as -1 unless it's
+// forced wider first.
+const autoIncrementColumnMaxValueCase = `CASE
+	WHEN c.DATA_TYPE = 'tinyint' THEN IF(c.COLUMN_TYPE LIKE '%unsigned%', 255, 127)
+	WHEN c.DATA_TYPE = 'smallint' THEN IF(c.COLUMN_TYPE LIKE '%unsigned%', 65535, 32767)
+	WHEN c.DATA_TYPE = 'mediumint' THEN IF(c.COLUMN_TYPE LIKE '%unsigned%', 16777215, 8388607)
+	WHEN c.DATA_TYPE = 'int' THEN IF(c.COLUMN_TYPE LIKE '%unsigned%', 4294967295, 2147483647)
+	WHEN c.DATA_TYPE = 'bigint' THEN IF(c.COLUMN_TYPE LIKE '%unsigned%', CAST(18446744073709551615 AS DECIMAL(20,0)), 9223372036854775807)
+	ELSE NULL
+END`
+
+// getAutoIncrementStats queries the db for the current auto_increment value,
+// the max value its type allows, and the resulting fraction (0 to 1) of
+// range used, for every auto_increment column.
+//
+// This query is slower than most others in this file: MySQL/MariaDB have to
+// look up every table's metadata to fill in AUTO_INCREMENT, no matter how we
+// filter. Expect it to be noticeably slower on servers with many tables,
+// especially right after a restart.
+//
+// MySQL 8.0 through 9.x have a stats cache bug: for a BIGINT UNSIGNED column
+// whose auto_increment value is above 9223372036854775807 (signed BIGINT
+// max), the cached AUTO_INCREMENT it hands back is wrong - it reports
+// 9223372036854775807 instead of the real value. A fresh, uncached read gets
+// it right. Since most servers run with caching on
+// (information_schema_stats_expiry=86400), this metric can under-report for
+// that one case. Confirmed fine on MySQL 5.7 and all MariaDB versions.
+func (c *mySQLClient) getAutoIncrementStats() ([]autoIncrementStats, error) {
+	query := "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, " +
+		"t.AUTO_INCREMENT, " +
+		"(" + autoIncrementColumnMaxValueCase + ") AS MAX_VALUE, " +
+		"LEAST(t.AUTO_INCREMENT / (" + autoIncrementColumnMaxValueCase + "), 1) AS UTILIZATION_RATIO " +
+		"FROM information_schema.COLUMNS c " +
+		"JOIN information_schema.TABLES t " +
+		"ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME " +
+		"WHERE c.EXTRA LIKE '%auto_increment%' " +
+		"AND t.AUTO_INCREMENT IS NOT NULL " +
+		"AND c.DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') " +
+		"AND c.TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys');"
+	rows, err := c.client.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var stats []autoIncrementStats
+	for rows.Next() {
+		var s autoIncrementStats
+		if err := rows.Scan(&s.schema, &s.table, &s.column, &s.currentValue, &s.maxValue, &s.utilizationRatio); err != nil {
+			return nil, err
+		}
+		stats = append(stats, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil
@@ -548,18 +773,26 @@ func (c *mySQLClient) getTableIoWaitsStats() ([]tableIoWaitsStats, error) {
 		stats = append(stats, s)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return stats, nil
 }
 
+// indexIoWaitsQuery lists the COUNT_ and SUM_TIMER_ columns in DELETE, FETCH, INSERT, UPDATE order so
+// they line up with the fields scanned in getIndexIoWaitsStats (countDelete, countFetch, countInsert,
+// countUpdate). The two must stay in sync, otherwise the mysql.index.io.wait.* metrics are reported
+// under the wrong operation. This matches the ordering already used by getTableIoWaitsStats.
+const indexIoWaitsQuery = "SELECT OBJECT_SCHEMA, OBJECT_NAME, ifnull(INDEX_NAME, 'NONE') as INDEX_NAME," +
+	"COUNT_DELETE, COUNT_FETCH, COUNT_INSERT, COUNT_UPDATE," +
+	"FLOOR(SUM_TIMER_DELETE/1000), FLOOR(SUM_TIMER_FETCH/1000), FLOOR(SUM_TIMER_INSERT/1000), FLOOR(SUM_TIMER_UPDATE/1000) " +
+	"FROM performance_schema.table_io_waits_summary_by_index_usage " +
+	"WHERE OBJECT_SCHEMA NOT IN ('mysql', 'performance_schema');"
+
 // getIndexIoWaitsStats queries the db for index_io_waits metrics.
 func (c *mySQLClient) getIndexIoWaitsStats() ([]indexIoWaitsStats, error) {
-	query := "SELECT OBJECT_SCHEMA, OBJECT_NAME, ifnull(INDEX_NAME, 'NONE') as INDEX_NAME," +
-		"COUNT_FETCH, COUNT_INSERT, COUNT_UPDATE, COUNT_DELETE," +
-		"FLOOR(SUM_TIMER_FETCH/1000), FLOOR(SUM_TIMER_INSERT/1000), FLOOR(SUM_TIMER_UPDATE/1000), FLOOR(SUM_TIMER_DELETE/1000) " +
-		"FROM performance_schema.table_io_waits_summary_by_index_usage " +
-		"WHERE OBJECT_SCHEMA NOT IN ('mysql', 'performance_schema');"
-
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(indexIoWaitsQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -574,6 +807,10 @@ func (c *mySQLClient) getIndexIoWaitsStats() ([]indexIoWaitsStats, error) {
 			return nil, err
 		}
 		stats = append(stats, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil
@@ -613,6 +850,10 @@ func (c *mySQLClient) getStatementEventsStats() ([]statementEventStats, error) {
 		stats = append(stats, s)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return stats, nil
 }
 
@@ -645,6 +886,10 @@ func (c *mySQLClient) getTableLockWaitEventStats() ([]tableLockWaitEventStats, e
 			return nil, err
 		}
 		stats = append(stats, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil
@@ -896,6 +1141,10 @@ func (c *mySQLClient) getReplicaStatusStats(supportsReplicaStatus bool) ([]repli
 		stats = append(stats, s)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return stats, nil
 }
 
@@ -969,19 +1218,25 @@ func (c *mySQLClient) getTopQueries(topNValue, lookbackTime uint64, supportsSamp
 		}
 		topQueries = append(topQueries, tq)
 	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return topQueries, nil
 }
 
 //go:embed templates/querySample.tmpl
 var querySampleTemplate string
 
-func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist bool) ([]querySample, error) {
+func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error) {
 	tmpl := template.Must(template.New("querySample").Option("missingkey=error").Parse(querySampleTemplate))
 	buf := bytes.Buffer{}
 
 	if err := tmpl.Execute(&buf, map[string]any{
-		"limit":               limit,
-		"supportsProcesslist": supportsProcesslist,
+		"limit":                 limit,
+		"supportsProcesslist":   supportsProcesslist,
+		"supportsDataLockWaits": supportsDataLockWaits,
 	}); err != nil {
 		return nil, fmt.Errorf("failed to execute template: %w", err)
 	}
@@ -1042,8 +1297,8 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist bool) ([
 				dest = append(dest, &s.statementTimerWait)
 			case "traceparent":
 				dest = append(dest, &s.traceparent)
-			case "blockers":
-				dest = append(dest, &s.blockers)
+			case "blocker_details":
+				dest = append(dest, &s.blockerDetails)
 			case "statement_timer_start":
 				dest = append(dest, &s.statementTimerStart)
 			case "client_program_name":
@@ -1059,6 +1314,10 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist bool) ([
 		s.processlistHost, s.clientPort = splitClientHostPort(s.processlistHost)
 
 		samples = append(samples, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return samples, nil
@@ -1261,6 +1520,10 @@ func query(c mySQLClient, query string) (map[string]string, error) {
 			return nil, err
 		}
 		stats[key] = val
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil

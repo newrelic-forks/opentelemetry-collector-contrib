@@ -26,15 +26,20 @@ import (
 	"github.com/lib/pq/pqerror"
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrcommon/testutil"
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrpostgresqlreceiver/internal/metadata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/tj/assert"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/dbauth"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
@@ -110,6 +115,7 @@ func TestSemconvQueryConflictsPreserveDatabaseNamespace(t *testing.T) {
 		config:            cfg,
 		mb:                metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
 		serviceInstanceID: "example.com:5432",
+		serverEndpoint:    newServerEndpoint(cfg, zap.NewNop()),
 		useOTelSemconv:    true,
 	}
 	retrieval := &dbRetrieval{
@@ -185,6 +191,7 @@ func TestScraper(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 		cfg.Databases = []string{"otel"}
@@ -218,7 +225,7 @@ func TestScraper(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -519,6 +526,7 @@ func TestScraperWithExecutionTime(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 		cfg.Databases = []string{"otel"}
@@ -535,7 +543,7 @@ func TestScraperWithExecutionTime(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -549,6 +557,7 @@ func TestScraperNoDatabaseSingle(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file, fileDefault string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 
@@ -601,7 +610,7 @@ func TestScraperNoDatabaseSingle(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 
 		cfg.MetricsBuilderConfig.Metrics.PostgresqlWalDelay.Enabled = false
@@ -633,7 +642,7 @@ func TestScraperNoDatabaseSingle(t *testing.T) {
 		expectedMetrics, err = golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -647,6 +656,7 @@ func TestScraperNoDatabaseMultipleWithoutPreciseLag(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 		defer testutil.SetFeatureGateForTest(t, metadata.PostgresqlreceiverPreciselagmetricsFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
@@ -687,7 +697,7 @@ func TestScraperNoDatabaseMultipleWithoutPreciseLag(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -743,17 +753,11 @@ func TestScraperNoDatabaseMultiple(t *testing.T) {
 		require.NoError(t, err)
 		compareOpts := []pmetrictest.CompareMetricsOption{
 			pmetrictest.IgnoreResourceAttributeValue("service.instance.id"),
+			pmetrictest.IgnoreResourceAttributeValue("server.address"),
 			pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(),
 			pmetrictest.IgnoreStartTimestamp(),
 			pmetrictest.IgnoreTimestamp(),
-		}
-		if useOTelSemconv {
-			compareOpts = append(
-				compareOpts,
-				pmetrictest.IgnoreResourceAttributeValue("server.address"),
-				pmetrictest.IgnoreResourceAttributeValue("server.port"),
-			)
 		}
 		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, compareOpts...))
 	}
@@ -769,6 +773,7 @@ func TestScraperWithResourceAttributeFeatureGate(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 
@@ -810,7 +815,7 @@ func TestScraperWithResourceAttributeFeatureGate(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -824,6 +829,7 @@ func TestScraperWithResourceAttributeFeatureGateSingle(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 
@@ -876,7 +882,7 @@ func TestScraperWithResourceAttributeFeatureGateSingle(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -890,6 +896,7 @@ func TestScraperExcludeDatabase(t *testing.T) {
 
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 		cfg.ExcludeDatabases = []string{"open"}
@@ -905,7 +912,7 @@ func TestScraperExcludeDatabase(t *testing.T) {
 		expectedMetrics, err := golden.ReadMetrics(expectedFile)
 		require.NoError(t, err)
 
-		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceMetricsOrder(),
+		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("server.address"), pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp()))
 	}
 
@@ -943,6 +950,7 @@ var querySampleColumns = []string{
 	querySampleColumnQueryID,
 	querySampleColumnPID,
 	querySampleColumnApplicationName,
+	querySampleColumnBackendType,
 	querySampleColumnQueryStartTimestamp,
 	querySampleColumnState,
 	querySampleColumnQuery,
@@ -972,6 +980,8 @@ func newQuerySampleRows(t *testing.T, values map[string]any) *sqlmock.Rows {
 }
 
 func TestScrapeQuerySample(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
+
 	cfg := createDefaultConfig().(*Config)
 	cfg.Databases = []string{}
 	cfg.LogsBuilderConfig.Events.DbServerQuerySample.Enabled = true
@@ -1003,6 +1013,7 @@ func TestScrapeQuerySample(t *testing.T) {
 		querySampleColumnQueryID:              "123131231231",
 		querySampleColumnPID:                  "1450",
 		querySampleColumnApplicationName:      "receiver",
+		querySampleColumnBackendType:          "client backend",
 		querySampleColumnQueryStartTimestamp:  "123445.123",
 		querySampleColumnState:                "idle",
 		querySampleColumnQuery:                "select * from pg_stat_activity where id = 32",
@@ -1016,7 +1027,7 @@ func TestScrapeQuerySample(t *testing.T) {
 	// golden.WriteLogs(t, expectedFile, actualLogs)
 	expectedLogs, err := golden.ReadLogs(expectedFile)
 	require.NoError(t, err)
-	errs := plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreResourceAttributeValue("service.instance.id"), plogtest.IgnoreTimestamp())
+	errs := plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreResourceAttributeValue("service.instance.id"), plogtest.IgnoreResourceAttributeValue("server.address"), plogtest.IgnoreTimestamp())
 	assert.NoError(t, errs)
 }
 
@@ -1049,6 +1060,7 @@ func TestScrapeQuerySampleSemconv(t *testing.T) {
 		querySampleColumnQueryID:              "123131231231",
 		querySampleColumnPID:                  "1450",
 		querySampleColumnApplicationName:      "receiver",
+		querySampleColumnBackendType:          "client backend",
 		querySampleColumnQueryStartTimestamp:  "123445.123",
 		querySampleColumnState:                "idle",
 		querySampleColumnQuery:                "select * from pg_stat_activity where id = 32",
@@ -1400,10 +1412,45 @@ func TestScrapeQuerySampleMultiBlocker(t *testing.T) {
 	assert.Equal(t, "2025-02-12T16:37:49Z", attrs["postgresql.blocking.transaction.start_time"])
 }
 
+// newSQLMockRows builds a one-row sqlmock result in the given column order,
+// filling any column missing from values with an empty string.
+func newSQLMockRows(columns []string, values map[string]any) *sqlmock.Rows {
+	rowValues := make([]driver.Value, len(columns))
+	for i, col := range columns {
+		if v, ok := values[col]; ok {
+			rowValues[i] = v
+			continue
+		}
+		rowValues[i] = ""
+	}
+
+	return sqlmock.NewRows(columns).AddRow(rowValues...)
+}
+
+var topQueryColumns = []string{
+	callsColumnName,
+	"datname",
+	sharedBlksDirtiedColumnName,
+	sharedBlksHitColumnName,
+	sharedBlksReadColumnName,
+	sharedBlksWrittenColumnName,
+	tempBlksReadColumnName,
+	tempBlksWrittenColumnName,
+	"query",
+	queryidColumnName,
+	"userid",
+	"rolname",
+	rowsColumnName,
+	totalExecTimeColumnName,
+	totalPlanTimeColumnName,
+}
+
 //go:embed testdata/scraper/top-query/expectedSql.sql
 var expectedScrapeTopQuery string
 
 func TestScrapeTopQueries(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
+
 	cfg := createDefaultConfig().(*Config)
 	cfg.Databases = []string{}
 	cfg.LogsBuilderConfig.Events.DbServerTopQuery.Enabled = true
@@ -1436,6 +1483,7 @@ func TestScrapeTopQueries(t *testing.T) {
 		"temp_blks_written":   "1116",
 		"query":               "select * from pg_stat_activity where id = 32",
 		"queryid":             queryid,
+		"userid":              "16415",
 		"rolname":             "master",
 		"rows":                "30",
 		"total_exec_time":     "11000",
@@ -1452,17 +1500,18 @@ func TestScrapeTopQueries(t *testing.T) {
 
 	scraper, scraperErr := newPostgreSQLScraper(settings, cfg, factory, newCache(30), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
 	require.NoError(t, scraperErr)
-	scraper.cache.Add(queryid+totalExecTimeColumnName, 10)
-	scraper.cache.Add(queryid+totalPlanTimeColumnName, 11)
-	scraper.cache.Add(queryid+callsColumnName, 120)
-	scraper.cache.Add(queryid+rowsColumnName, 20)
+	cacheKeyPrefix := "postgres\x0016415\x00" + queryid + "\x00"
+	scraper.cache.Add(cacheKeyPrefix+totalExecTimeColumnName, 10)
+	scraper.cache.Add(cacheKeyPrefix+totalPlanTimeColumnName, 11)
+	scraper.cache.Add(cacheKeyPrefix+callsColumnName, 120)
+	scraper.cache.Add(cacheKeyPrefix+rowsColumnName, 20)
 
-	scraper.cache.Add(queryid+sharedBlksDirtiedColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksHitColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksReadColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksWrittenColumnName, 1110)
-	scraper.cache.Add(queryid+tempBlksReadColumnName, 1110)
-	scraper.cache.Add(queryid+tempBlksWrittenColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksDirtiedColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksHitColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksReadColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksWrittenColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+tempBlksReadColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+tempBlksWrittenColumnName, 1110)
 
 	mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(sqlmock.NewRows(expectedRows).FromCSVString(expectedValues[:len(expectedValues)-1]))
 	expectPrepareLookupExplain(mock, queryid, expectedReturnedValue["query"], 0, "[{\"Plan\":{\"Node Type\":\"Merge Join\",\"Parallel Aware\":false,\"Async Capable\":false,\"Join Type\":\"Inner\",\"Startup Cost\":0.43,\"Total Cost\":55.27,\"Plan Rows\":290,\"Plan Width\":1675,\"Inner Unique\":\"?\",\"Merge Cond\":\"( e.businessentityid = p.businessentityid )\",\"Plans\":[{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Outer\",\"Parallel Aware\":false,\"Async Capable\":false,\"Scan Direction\":\"Forward\",\"Index Name\":\"PK_Employee_BusinessEntityID\",\"Relation Name\":\"employee\",\"Alias\":\"e\",\"Startup Cost\":0.15,\"Total Cost\":21.5,\"Plan Rows\":290,\"Plan Width\":112},{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Parallel Aware\":false,\"Async Capable\":false,\"Scan Direction\":\"Forward\",\"Index Name\":\"PK_Person_BusinessEntityID\",\"Relation Name\":\"person\",\"Alias\":\"p\",\"Startup Cost\":0.29,\"Total Cost\":2261.87,\"Plan Rows\":19972,\"Plan Width\":1563}]}}]")
@@ -1471,20 +1520,280 @@ func TestScrapeTopQueries(t *testing.T) {
 	expectedFile := filepath.Join("testdata", "scraper", "top-query", "expected.yaml")
 	expectedLogs, err := golden.ReadLogs(expectedFile)
 	require.NoError(t, err)
-	errs := plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreResourceAttributeValue("service.instance.id"), plogtest.IgnoreTimestamp())
+	errs := plogtest.CompareLogs(expectedLogs, actualLogs, plogtest.IgnoreResourceAttributeValue("service.instance.id"), plogtest.IgnoreResourceAttributeValue("server.address"), plogtest.IgnoreTimestamp())
 	assert.NoError(t, errs)
 
 	// Verify the cache has updated with latest counter
 
-	calls, callsExists := scraper.cache.Get(queryid + callsColumnName)
+	calls, callsExists := scraper.cache.Get(cacheKeyPrefix + callsColumnName)
 	assert.True(t, callsExists)
 	assert.Equal(t, float64(123), calls)
-	execTime, execTimeExists := scraper.cache.Get(queryid + totalExecTimeColumnName)
+	execTime, execTimeExists := scraper.cache.Get(cacheKeyPrefix + totalExecTimeColumnName)
 	assert.True(t, execTimeExists)
 	assert.Equal(t, float64(11), execTime)
-	planTime, planTimeExists := scraper.cache.Get(queryid + totalPlanTimeColumnName)
+	planTime, planTimeExists := scraper.cache.Get(cacheKeyPrefix + totalPlanTimeColumnName)
 	assert.True(t, planTimeExists)
 	assert.Equal(t, float64(12), planTime)
+}
+
+// TestScrapeTopQueriesDbServerQueryPlanEvent covers both sides of the db.server.query_plan switch.
+func TestScrapeTopQueriesDbServerQueryPlanEvent(t *testing.T) {
+	newScraper := func(t *testing.T, topQueryEnabled, queryPlanEnabled bool) (*postgreSQLScraper, sqlmock.Sqlmock) {
+		t.Helper()
+		cfg := createDefaultConfig().(*Config)
+		cfg.Databases = []string{}
+		cfg.LogsBuilderConfig.Events.DbServerTopQuery.Enabled = topQueryEnabled
+		cfg.LogsBuilderConfig.Events.DbServerQueryPlan.Enabled = queryPlanEnabled
+		cfg.TopQueryCollection.ExplainFunctionName = "" // these mocks only expect the inline EXPLAIN sequence
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+		require.NoError(t, err)
+		t.Cleanup(func() { db.Close() })
+
+		settings := receivertest.NewNopSettings(metadata.Type)
+		logger, err := zap.NewProduction()
+		require.NoError(t, err)
+		settings.TelemetrySettings = component.TelemetrySettings{Logger: logger}
+
+		scraper, scraperErr := newPostgreSQLScraper(settings, cfg, mockSimpleClientFactory{db: db}, newCache(30), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+		require.NoError(t, scraperErr)
+		return scraper, mock
+	}
+
+	t.Run("disabled keeps the plan on db.server.top_query", func(t *testing.T) {
+		scraper, mock := newScraper(t, true, false)
+
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(newSQLMockRows(topQueryColumns, map[string]any{
+			callsColumnName:             "123",
+			"datname":                   "postgres",
+			sharedBlksDirtiedColumnName: "1111",
+			sharedBlksHitColumnName:     "1112",
+			sharedBlksReadColumnName:    "1113",
+			sharedBlksWrittenColumnName: "1114",
+			tempBlksReadColumnName:      "1115",
+			tempBlksWrittenColumnName:   "1116",
+			"query":                     "select * from pg_stat_activity where id = 32",
+			queryidColumnName:           "114514",
+			"userid":                    "16415",
+			"rolname":                   "master",
+			rowsColumnName:              "30",
+			totalExecTimeColumnName:     "11000",
+			totalPlanTimeColumnName:     "12000",
+		}))
+		expectPrepareLookupExplain(mock, "114514", "select * from pg_stat_activity where id = 32", 0, `[{"Plan":{"Node Type":"Seq Scan"}}]`)
+		mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_114514").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, 1, actualLogs.LogRecordCount())
+		lr := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		assert.Equal(t, "db.server.top_query", lr.EventName())
+		plan, ok := lr.Attributes().Get("postgresql.query_plan")
+		require.True(t, ok, "db.server.top_query must keep postgresql.query_plan while db.server.query_plan is disabled")
+		assert.NotEmpty(t, plan.Str())
+	})
+
+	t.Run("enabled moves the plan to db.server.query_plan", func(t *testing.T) {
+		scraper, mock := newScraper(t, true, true)
+
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(newSQLMockRows(topQueryColumns, map[string]any{
+			callsColumnName:             "123",
+			"datname":                   "postgres",
+			sharedBlksDirtiedColumnName: "1111",
+			sharedBlksHitColumnName:     "1112",
+			sharedBlksReadColumnName:    "1113",
+			sharedBlksWrittenColumnName: "1114",
+			tempBlksReadColumnName:      "1115",
+			tempBlksWrittenColumnName:   "1116",
+			"query":                     "select * from pg_stat_activity where id = 32",
+			queryidColumnName:           "114514",
+			"userid":                    "16415",
+			"rolname":                   "master",
+			rowsColumnName:              "30",
+			totalExecTimeColumnName:     "11000",
+			totalPlanTimeColumnName:     "12000",
+		}))
+		expectPrepareLookupExplain(mock, "114514", "select * from pg_stat_activity where id = 32", 0, `[{"Plan":{"Node Type":"Seq Scan"}}]`)
+		mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_114514").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, 2, actualLogs.LogRecordCount())
+
+		records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+		byEventName := make(map[string]int, records.Len())
+		for i := 0; i < records.Len(); i++ {
+			byEventName[records.At(i).EventName()] = i
+		}
+
+		topQuery := records.At(byEventName["db.server.top_query"])
+		_, hasPlan := topQuery.Attributes().Get("postgresql.query_plan")
+		assert.False(t, hasPlan, "postgresql.query_plan must be removed from db.server.top_query once db.server.query_plan is enabled")
+
+		queryPlan := records.At(byEventName["db.server.query_plan"])
+		assert.Equal(t, 6, queryPlan.Attributes().Len())
+		for attribute, want := range map[string]string{
+			"db.system.name":        "postgresql",
+			"postgresql.queryid":    "114514",
+			"db.namespace":          "postgres",
+			"postgresql.userid":     "16415",
+			"postgresql.rolname":    "master",
+			"postgresql.query_plan": `[{"Plan":{"Node Type":"Seq Scan"}}]`,
+		} {
+			got, found := queryPlan.Attributes().Get(attribute)
+			require.True(t, found, "db.server.query_plan is missing %s", attribute)
+			assert.Equal(t, want, got.Str(), attribute)
+		}
+	})
+
+	t.Run("enabled without db.server.top_query collects nothing", func(t *testing.T) {
+		scraper, mock := newScraper(t, false, true)
+
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(newSQLMockRows(topQueryColumns, map[string]any{
+			callsColumnName:             "123",
+			"datname":                   "postgres",
+			sharedBlksDirtiedColumnName: "1111",
+			sharedBlksHitColumnName:     "1112",
+			sharedBlksReadColumnName:    "1113",
+			sharedBlksWrittenColumnName: "1114",
+			tempBlksReadColumnName:      "1115",
+			tempBlksWrittenColumnName:   "1116",
+			"query":                     "select * from pg_stat_activity where id = 32",
+			queryidColumnName:           "114514",
+			"userid":                    "16415",
+			"rolname":                   "master",
+			rowsColumnName:              "30",
+			totalExecTimeColumnName:     "11000",
+			totalPlanTimeColumnName:     "12000",
+		}))
+		expectPrepareLookupExplain(mock, "114514", "select * from pg_stat_activity where id = 32", 0, `[{"Plan":{"Node Type":"Seq Scan"}}]`)
+		mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_114514").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, 0, actualLogs.LogRecordCount())
+	})
+
+	// Two roles running the same statement in the same database share (queryid, db.namespace).
+	t.Run("two roles sharing a queryid get distinct db.server.query_plan records", func(t *testing.T) {
+		scraper, mock := newScraper(t, true, true)
+
+		rows := sqlmock.NewRows(topQueryColumns).
+			AddRow("100", "postgres", "1111", "1112", "1113", "1114", "1115", "1116",
+				"select * from pg_stat_activity where id = 32", "114514", "16415", "roleA", "30", "11000", "12000").
+			AddRow("100", "postgres", "1111", "1112", "1113", "1114", "1115", "1116",
+				"select * from pg_stat_activity where id = 32", "114514", "16416", "roleB", "30", "22000", "23000")
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(rows)
+		// Same queryid, different rolname: each role still gets its own EXPLAIN cycle.
+		for range 2 {
+			expectPrepareLookupExplain(mock, "114514", "select * from pg_stat_activity where id = 32", 0, `[{"Plan":{"Node Type":"Seq Scan"}}]`)
+			mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_114514").WillReturnResult(sqlmock.NewResult(0, 0))
+		}
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+
+		records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+		var queryPlanRecords []plog.LogRecord
+		for i := 0; i < records.Len(); i++ {
+			if records.At(i).EventName() == "db.server.query_plan" {
+				queryPlanRecords = append(queryPlanRecords, records.At(i))
+			}
+		}
+		require.Len(t, queryPlanRecords, 2, "both roles must produce their own db.server.query_plan record")
+
+		gotRolnames := make(map[string]bool, 2)
+		gotUserids := make(map[string]bool, 2)
+		for _, lr := range queryPlanRecords {
+			queryID, ok := lr.Attributes().Get("postgresql.queryid")
+			require.True(t, ok)
+			assert.Equal(t, "114514", queryID.Str())
+			namespace, ok := lr.Attributes().Get("db.namespace")
+			require.True(t, ok)
+			assert.Equal(t, "postgres", namespace.Str())
+			userid, ok := lr.Attributes().Get("postgresql.userid")
+			require.True(t, ok)
+			gotUserids[userid.Str()] = true
+			rolname, ok := lr.Attributes().Get("postgresql.rolname")
+			require.True(t, ok, "postgresql.rolname must be present to disambiguate records sharing (queryid, db.namespace)")
+			gotRolnames[rolname.Str()] = true
+		}
+		assert.Equal(t, map[string]bool{"roleA": true, "roleB": true}, gotRolnames)
+		assert.Equal(t, map[string]bool{"16415": true, "16416": true}, gotUserids)
+	})
+
+	// Same queryid and database, both dropped roles (empty rolname): userid still
+	// tells them apart.
+	t.Run("two dropped roles sharing a queryid stay distinct via userid", func(t *testing.T) {
+		scraper, mock := newScraper(t, true, true)
+
+		rows := sqlmock.NewRows(topQueryColumns).
+			AddRow("100", "postgres", "1111", "1112", "1113", "1114", "1115", "1116",
+				"select * from pg_stat_activity where id = 32", "114514", "16415", "", "30", "11000", "12000").
+			AddRow("100", "postgres", "1111", "1112", "1113", "1114", "1115", "1116",
+				"select * from pg_stat_activity where id = 32", "114514", "16416", "", "30", "22000", "23000")
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(rows)
+		// Different userid, so each still gets its own EXPLAIN cycle.
+		for range 2 {
+			expectPrepareLookupExplain(mock, "114514", "select * from pg_stat_activity where id = 32", 0, `[{"Plan":{"Node Type":"Seq Scan"}}]`)
+			mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_114514").WillReturnResult(sqlmock.NewResult(0, 0))
+		}
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		records := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+		var queryPlanRecords []plog.LogRecord
+		for i := 0; i < records.Len(); i++ {
+			if records.At(i).EventName() == "db.server.query_plan" {
+				queryPlanRecords = append(queryPlanRecords, records.At(i))
+			}
+		}
+		require.Len(t, queryPlanRecords, 2, "both dropped-role rows must produce their own db.server.query_plan record")
+
+		gotUserids := make(map[string]bool, 2)
+		for _, lr := range queryPlanRecords {
+			rolname, ok := lr.Attributes().Get("postgresql.rolname")
+			require.True(t, ok)
+			assert.Empty(t, rolname.Str(), "rolname is empty for a dropped role")
+			userid, ok := lr.Attributes().Get("postgresql.userid")
+			require.True(t, ok, "postgresql.userid must be present to disambiguate records with empty rolname")
+			gotUserids[userid.Str()] = true
+		}
+		assert.Equal(t, map[string]bool{"16415": true, "16416": true}, gotUserids)
+	})
+
+	t.Run("no plan available yields db.server.top_query only", func(t *testing.T) {
+		scraper, mock := newScraper(t, true, true)
+
+		// A non-explainable query (GRANT is not in the EXPLAIN whitelist) so
+		// explainQuery short-circuits to ("", nil) without issuing EXPLAIN.
+		mock.ExpectQuery(expectedScrapeTopQuery).WillReturnRows(newSQLMockRows(topQueryColumns, map[string]any{
+			callsColumnName:             "123",
+			"datname":                   "postgres",
+			sharedBlksDirtiedColumnName: "1111",
+			sharedBlksHitColumnName:     "1112",
+			sharedBlksReadColumnName:    "1113",
+			sharedBlksWrittenColumnName: "1114",
+			tempBlksReadColumnName:      "1115",
+			tempBlksWrittenColumnName:   "1116",
+			"query":                     "GRANT SELECT ON pg_locks TO demo",
+			queryidColumnName:           "114514",
+			"userid":                    "16415",
+			"rolname":                   "master",
+			rowsColumnName:              "30",
+			totalExecTimeColumnName:     "11000",
+			totalPlanTimeColumnName:     "12000",
+		}))
+
+		actualLogs, err := scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, 1, actualLogs.LogRecordCount())
+		lr := actualLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		assert.Equal(t, "db.server.top_query", lr.EventName())
+		_, hasPlan := lr.Attributes().Get("postgresql.query_plan")
+		assert.False(t, hasPlan, "postgresql.query_plan is removed from db.server.top_query whenever db.server.query_plan is enabled")
+	})
 }
 
 func TestScrapeTopQueriesViaFunction(t *testing.T) {
@@ -1521,6 +1830,7 @@ func TestScrapeTopQueriesViaFunction(t *testing.T) {
 		"temp_blks_written":   "1116",
 		"query":               rawQuery,
 		"queryid":             queryid,
+		"userid":              "16415",
 		"rolname":             "master",
 		"rows":                "30",
 		"total_exec_time":     "11000",
@@ -1537,17 +1847,18 @@ func TestScrapeTopQueriesViaFunction(t *testing.T) {
 
 	scraper, scraperErr := newPostgreSQLScraper(settings, cfg, factory, newCache(30), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
 	require.NoError(t, scraperErr)
-	scraper.cache.Add(queryid+totalExecTimeColumnName, 10)
-	scraper.cache.Add(queryid+totalPlanTimeColumnName, 11)
-	scraper.cache.Add(queryid+callsColumnName, 120)
-	scraper.cache.Add(queryid+rowsColumnName, 20)
+	cacheKeyPrefix := "postgres\x0016415\x00" + queryid + "\x00"
+	scraper.cache.Add(cacheKeyPrefix+totalExecTimeColumnName, 10)
+	scraper.cache.Add(cacheKeyPrefix+totalPlanTimeColumnName, 11)
+	scraper.cache.Add(cacheKeyPrefix+callsColumnName, 120)
+	scraper.cache.Add(cacheKeyPrefix+rowsColumnName, 20)
 
-	scraper.cache.Add(queryid+sharedBlksDirtiedColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksHitColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksReadColumnName, 1110)
-	scraper.cache.Add(queryid+sharedBlksWrittenColumnName, 1110)
-	scraper.cache.Add(queryid+tempBlksReadColumnName, 1110)
-	scraper.cache.Add(queryid+tempBlksWrittenColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksDirtiedColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksHitColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksReadColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+sharedBlksWrittenColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+tempBlksReadColumnName, 1110)
+	scraper.cache.Add(cacheKeyPrefix+tempBlksWrittenColumnName, 1110)
 
 	functionPlan := `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"pg_stat_activity"}}]`
 
@@ -2071,6 +2382,103 @@ func TestScrapeTopQueriesCollectsOnlyWhenIntervalHasElapsed(t *testing.T) {
 	assert.Equal(t, collectionTime, scraper.lastExecutionTimestamp, "No new collection should happen until configured collection_interval")
 }
 
+func TestScrapeQuerySamplesHonorsConnectDatabase(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Databases = []string{"mydb"}
+	cfg.ConnectDatabase = "monitoring"
+	cfg.LogsBuilderConfig.Events.DbServerQuerySample.Enabled = true
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	settings := receivertest.NewNopSettings(metadata.Type)
+	logger, err := zap.NewProduction()
+	require.NoError(t, err)
+	settings.TelemetrySettings = component.TelemetrySettings{Logger: logger}
+
+	factory := &recordingClientFactory{mockSimpleClientFactory: mockSimpleClientFactory{db: db}}
+	scraper, err := newPostgreSQLScraper(settings, cfg, factory, newCache(30), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	mock.ExpectQuery(".*").WillReturnRows(sqlmock.NewRows(querySampleColumns))
+
+	_, err = scraper.scrapeQuerySamples(t.Context(), 30)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// The connection target (monitoring) is independent of the reporting scope
+	// (mydb) — connecting to monitoring must not add it to Databases.
+	require.Equal(t, []string{"monitoring"}, factory.requestedDatabases)
+	require.Equal(t, []string{"mydb"}, cfg.Databases)
+}
+
+func TestScrapeTopQueryHonorsConnectDatabase(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Databases = []string{"mydb"}
+	cfg.ConnectDatabase = "monitoring"
+	cfg.LogsBuilderConfig.Events.DbServerTopQuery.Enabled = true
+
+	db, _, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	settings := receivertest.NewNopSettings(metadata.Type)
+	logger, err := zap.NewProduction()
+	require.NoError(t, err)
+	settings.TelemetrySettings = component.TelemetrySettings{Logger: logger}
+
+	factory := &recordingClientFactory{mockSimpleClientFactory: mockSimpleClientFactory{db: db}}
+	scraper, err := newPostgreSQLScraper(settings, cfg, factory, newCache(30), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	_, err = scraper.scrapeTopQuery(t.Context(), 31, 32, 33, time.Minute)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"monitoring"}, factory.requestedDatabases)
+	require.Equal(t, []string{"mydb"}, cfg.Databases)
+}
+
+func TestScrapeHonorsConnectDatabase(t *testing.T) {
+	factory := new(mockClientFactory)
+	factory.initMocksWithConnectDatabase([]string{"mydb"}, "monitoring")
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.Databases = []string{"mydb"}
+	cfg.ConnectDatabase = "monitoring"
+
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, factory, newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	_, err = scraper.scrape(t.Context())
+	require.NoError(t, err)
+
+	// scrape's discovery/server-level client must come from connect_database
+	// ("monitoring"), not the hardcoded defaultPostgreSQLDatabase constant.
+	factory.AssertCalled(t, "getClient", mock.Anything, "monitoring")
+	factory.AssertNotCalled(t, "getClient", mock.Anything, defaultPostgreSQLDatabase)
+}
+
+func TestScrapeConnectsToConnectDatabaseEvenWhenExcluded(t *testing.T) {
+	factory := new(mockClientFactory)
+	factory.initMocksWithConnectDatabase([]string{"mydb"}, "monitoring")
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.Databases = []string{"mydb"}
+	cfg.ConnectDatabase = "monitoring"
+	cfg.ExcludeDatabases = []string{"monitoring"}
+
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, factory, newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	_, err = scraper.scrape(t.Context())
+	require.NoError(t, err)
+
+	// connect_database is excluded from reporting, but the receiver still
+	// connects to it for discovery and server-level queries.
+	factory.AssertCalled(t, "getClient", mock.Anything, "monitoring")
+}
+
 func TestIsCollectionDue(t *testing.T) {
 	collectionInterval := 20 * time.Second
 	currentCollectionTime := time.Now()
@@ -2242,7 +2650,7 @@ func TestExplainQuery(t *testing.T) {
 			}
 			expectPrepareLookupExplain(mock, tc.normalizedQueryID, expectedPrepared, tc.paramCount, tc.mockPlanResult)
 
-			plan, err := client.explainQuery(tc.query, tc.queryID, "", logger)
+			plan, err := client.explainQuery(t.Context(), tc.query, tc.queryID, "", logger)
 			require.NoError(t, err)
 			assert.Equal(t, tc.mockPlanResult, plan)
 		})
@@ -2274,7 +2682,7 @@ func TestExplainQueryInlineParamCountLookupEmpty(t *testing.T) {
 	mock.ExpectQuery("/* otel-collector-ignore */ SELECT COALESCE(array_length(parameter_types, 1), 0) AS param_count FROM pg_prepared_statements WHERE name = 'otel_30001';").
 		WillReturnRows(sqlmock.NewRows([]string{"param_count"}))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found in pg_prepared_statements")
 	assert.Empty(t, plan)
@@ -2307,7 +2715,7 @@ func TestExplainQueryInlineParamCountLookupFails(t *testing.T) {
 		WillReturnError(errors.New("dial tcp: connection reset by peer"))
 	mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_30002").WillReturnResult(sqlmock.NewResult(0, 0))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -2336,7 +2744,7 @@ func TestExplainQueryInlinePrepareFails(t *testing.T) {
 		WillReturnError(errors.New("pq: syntax error"))
 	mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_30003").WillReturnResult(sqlmock.NewResult(0, 0))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -2370,7 +2778,7 @@ func TestExplainQueryInlineExplainExecuteFails(t *testing.T) {
 		WillReturnError(errors.New("pq: permission denied for table orders"))
 	mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_30004").WillReturnResult(sqlmock.NewResult(0, 0))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -2396,7 +2804,7 @@ func TestExplainQueryInlineEmptyExplainResult(t *testing.T) {
 
 	expectPrepareLookupExplain(mock, "30005", query, 1, "")
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.NoError(t, err)
 	assert.Empty(t, plan)
 }
@@ -2447,7 +2855,7 @@ func TestExplainQueryInlineVersionGate(t *testing.T) {
 			// the test if explainQuery touches PREPARE/EXPLAIN at all, proving the version gate
 			// short-circuits before any of that.
 
-			plan, err := client.explainQuery(query, queryID, "", logger)
+			plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 			require.NoError(t, err)
 			if tc.expectPrepareAndRun {
 				assert.Equal(t, `[{"Plan":{"Node Type":"Index Scan"}}]`, plan)
@@ -2479,7 +2887,7 @@ func TestExplainQueryInlineVersionLookupFails(t *testing.T) {
 
 	mock.ExpectQuery("SHOW server_version;").WillReturnError(errors.New("dial tcp: connection reset by peer"))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -2505,7 +2913,7 @@ func TestExplainQueryInlineVersionUnparseable(t *testing.T) {
 
 	expectServerVersion(mock, "not-a-version")
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -2538,7 +2946,7 @@ func TestExplainQueryInlineDedicatedConnectionFails(t *testing.T) {
 	query := "SELECT * FROM users WHERE id = $1"
 	queryID := "40004"
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 }
@@ -2660,7 +3068,7 @@ func TestExplainQueryInlinePermissionDeniedIsNotCachedAcrossScrapes(t *testing.T
 		WillReturnError(&pq.Error{Code: pqerror.InsufficientPrivilege, Message: "permission denied for table orders"})
 	mock.ExpectExec("/* otel-collector-ignore */ DEALLOCATE PREPARE otel_50001").WillReturnResult(sqlmock.NewResult(0, 0))
 
-	plan, err := client.explainQuery(query, queryID, "", logger)
+	plan, err := client.explainQuery(t.Context(), query, queryID, "", logger)
 	require.Error(t, err)
 	assert.Empty(t, plan)
 	assert.False(t, shouldCacheExplainFailure(err), "collectTopQuery must not cache this error, so the query is retried next scrape")
@@ -2685,7 +3093,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 			WithArgs(query).
 			WillReturnRows(sqlmock.NewRows([]string{"explain_statement"}).AddRow(mockPlan))
 
-		plan, err := client.explainQuery(query, "12345", `"otel"."explain_statement"`, logger)
+		plan, err := client.explainQuery(t.Context(), query, "12345", `"otel"."explain_statement"`, logger)
 		require.NoError(t, err)
 		assert.Equal(t, mockPlan, plan)
 	})
@@ -2707,7 +3115,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 			WithArgs(query).
 			WillReturnRows(sqlmock.NewRows([]string{"explain_statement"}).AddRow(mockPlan))
 
-		plan, err := client.explainQuery(query, "12346", `"otel"."explain_statement"`, logger)
+		plan, err := client.explainQuery(t.Context(), query, "12346", `"otel"."explain_statement"`, logger)
 		require.NoError(t, err)
 		assert.Equal(t, mockPlan, plan)
 	})
@@ -2728,7 +3136,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 			WithArgs(query).
 			WillReturnError(&pq.Error{Code: pqerror.UndefinedFunction, Message: "function does not exist"})
 
-		plan, err := client.explainQuery(query, "12347", `"otel"."explain_statement"`, logger)
+		plan, err := client.explainQuery(t.Context(), query, "12347", `"otel"."explain_statement"`, logger)
 		require.Error(t, err)
 		assert.Empty(t, plan)
 		var pqErr *pq.Error
@@ -2752,7 +3160,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 			WithArgs(query).
 			WillReturnError(&pq.Error{Code: pqerror.Code("42501"), Message: "permission denied for table orders"})
 
-		plan, err := client.explainQuery(query, "12349", `"otel"."explain_statement"`, logger)
+		plan, err := client.explainQuery(t.Context(), query, "12349", `"otel"."explain_statement"`, logger)
 		require.Error(t, err)
 		assert.Empty(t, plan)
 		var pqErr *pq.Error
@@ -2770,7 +3178,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 
 		client := &postgreSQLClient{client: db, closeFn: func() error { return nil }}
 
-		plan, err := client.explainQuery("GRANT SELECT ON users TO demo", "12348", `"otel"."explain_statement"`, logger)
+		plan, err := client.explainQuery(t.Context(), "GRANT SELECT ON users TO demo", "12348", `"otel"."explain_statement"`, logger)
 		require.NoError(t, err)
 		assert.Empty(t, plan)
 		// no mock.ExpectQuery set up — sqlmock fails the test if explainQuery touches the DB
@@ -2790,7 +3198,7 @@ func TestExplainQueryViaFunction(t *testing.T) {
 		// expects the INLINE sequence, not the function — proves explainFunction=="" always wins
 		expectPrepareLookupExplain(mock, "12350", query, 1, `[{"Plan":{"Node Type":"LockRows"}}]`)
 
-		plan, err := client.explainQuery(query, "12350", "", logger)
+		plan, err := client.explainQuery(t.Context(), query, "12350", "", logger)
 		require.NoError(t, err)
 		assert.Equal(t, `[{"Plan":{"Node Type":"LockRows"}}]`, plan)
 	})
@@ -2833,7 +3241,7 @@ func TestExplainQueryViaFunctionVersionGate(t *testing.T) {
 			}
 			// If expectFunctionCall is false, sqlmock fails the test if the function gets called.
 
-			plan, err := client.explainQuery(query, queryID, `"otel"."explain_statement"`, logger)
+			plan, err := client.explainQuery(t.Context(), query, queryID, `"otel"."explain_statement"`, logger)
 			require.NoError(t, err)
 			if tc.expectFunctionCall {
 				assert.Equal(t, `[{"Plan":{"Node Type":"LockRows"}}]`, plan)
@@ -3025,6 +3433,99 @@ func TestScraperExplainFunctionProbeCache(t *testing.T) {
 	})
 }
 
+func TestStart_VersionDetectionSuccess(t *testing.T) {
+	factory := new(mockClientFactory)
+	versionClient := new(mockClient)
+	versionClient.On("Close").Return(nil)
+	versionClient.On("getVersion").Return("14.5", nil)
+	factory.On("getClient", mock.Anything, defaultPostgreSQLDatabase).Return(versionClient, nil)
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, factory, newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	require.NoError(t, scraper.start(t.Context(), componenttest.NewNopHost()))
+	assert.Equal(t, "14.5", scraper.dbVersion)
+	factory.AssertExpectations(t)
+	versionClient.AssertExpectations(t)
+}
+
+func TestStart_VersionDetectionConnectFailure(t *testing.T) {
+	factory := new(mockClientFactory)
+	factory.On("getClient", mock.Anything, defaultPostgreSQLDatabase).
+		Return((*mockClient)(nil), errors.New("connection refused"))
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	core, logs := observer.New(zapcore.WarnLevel)
+	settings := receivertest.NewNopSettings(metadata.Type)
+	settings.Logger = zap.New(core)
+	scraper, err := newPostgreSQLScraper(settings, cfg, factory, newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	require.NoError(t, scraper.start(t.Context(), componenttest.NewNopHost()))
+	assert.Empty(t, scraper.dbVersion)
+	assert.Equal(t, 1, logs.FilterMessage("failed to connect for version detection. db.system.version will not be set").Len())
+}
+
+func TestStart_VersionDetectionQueryFailure(t *testing.T) {
+	factory := new(mockClientFactory)
+	versionClient := new(mockClient)
+	versionClient.On("Close").Return(nil)
+	versionClient.On("getVersion").Return("", errors.New("query failed"))
+	factory.On("getClient", mock.Anything, defaultPostgreSQLDatabase).Return(versionClient, nil)
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	core, logs := observer.New(zapcore.WarnLevel)
+	settings := receivertest.NewNopSettings(metadata.Type)
+	settings.Logger = zap.New(core)
+	scraper, err := newPostgreSQLScraper(settings, cfg, factory, newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	require.NoError(t, scraper.start(t.Context(), componenttest.NewNopHost()))
+	assert.Empty(t, scraper.dbVersion)
+	assert.Equal(t, 1, logs.FilterMessage("failed to detect PostgreSQL version. db.system.version will not be set").Len())
+	factory.AssertExpectations(t)
+	versionClient.AssertExpectations(t)
+}
+
+func TestSetServerResourceAttributes_VersionEmittedWhenEnabled(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	scraper := &postgreSQLScraper{
+		config:    cfg,
+		mb:        metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
+		dbVersion: "17.2",
+	}
+
+	rb := scraper.mb.NewResourceBuilder()
+	scraper.setServerResourceAttributes(rb)
+	res := rb.Emit()
+
+	version, ok := res.Attributes().Get("db.system.version")
+	require.True(t, ok)
+	assert.Equal(t, "17.2", version.Str())
+}
+
+func TestSetServerResourceAttributes_EmptyVersionOmitsAttribute(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.ResourceAttributes.DbSystemVersion.Enabled = true
+	scraper := &postgreSQLScraper{
+		config:    cfg,
+		mb:        metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
+		dbVersion: "",
+	}
+
+	rb := scraper.mb.NewResourceBuilder()
+	scraper.setServerResourceAttributes(rb)
+	res := rb.Emit()
+
+	_, ok := res.Attributes().Get("db.system.version")
+	assert.False(t, ok)
+}
+
 type (
 	mockClientFactory       struct{ mock.Mock }
 	mockClient              struct{ mock.Mock }
@@ -3034,7 +3535,7 @@ type (
 )
 
 // explainQuery implements client.
-func (*mockClient) explainQuery(string, string, string, *zap.Logger) (string, error) {
+func (*mockClient) explainQuery(context.Context, string, string, string, *zap.Logger) (string, error) {
 	panic("unimplemented")
 }
 
@@ -3063,6 +3564,19 @@ func (m mockSimpleClientFactory) getClient(context.Context, string) (client, err
 		client:  m.db,
 		closeFn: m.close,
 	}, nil
+}
+
+// recordingClientFactory records the databases passed to getClient.
+type recordingClientFactory struct {
+	mockSimpleClientFactory
+	requestedDatabases []string
+}
+
+var _ postgreSQLClientFactory = (*recordingClientFactory)(nil)
+
+func (m *recordingClientFactory) getClient(ctx context.Context, database string) (client, error) {
+	m.requestedDatabases = append(m.requestedDatabases, database)
+	return m.mockSimpleClientFactory.getClient(ctx, database)
 }
 
 // getQuerySamples implements client.
@@ -3190,9 +3704,17 @@ func (m *mockClientFactory) close() error {
 }
 
 func (m *mockClientFactory) initMocks(databases []string) {
+	m.initMocksWithConnectDatabase(databases, defaultPostgreSQLDatabase)
+}
+
+// initMocksWithConnectDatabase behaves like initMocks, but registers the
+// cluster-wide ("list") client under connectDatabase instead of the
+// defaultPostgreSQLDatabase constant, so tests can verify the receiver
+// connects to a configured connect_database rather than a hardcoded value.
+func (m *mockClientFactory) initMocksWithConnectDatabase(databases []string, connectDatabase string) {
 	listClient := new(mockClient)
 	listClient.initMocks(defaultPostgreSQLDatabase, "public", databases, 0)
-	m.On("getClient", mock.Anything, defaultPostgreSQLDatabase).Return(listClient, nil)
+	m.On("getClient", mock.Anything, connectDatabase).Return(listClient, nil)
 
 	for index, db := range databases {
 		client := new(mockClient)
@@ -3560,7 +4082,7 @@ func TestNewPostgreSQLScraperSemconvServiceInstanceID(t *testing.T) {
 	require.NoError(t, err)
 
 	seed := net.JoinHostPort(hostname, "5432")
-	expected := uuid.NewSHA1(otelNamespaceUUID, []byte(seed)).String()
+	expected := newServiceInstanceID(seed)
 	assert.Equal(t, expected, scraper.serviceInstanceID)
 }
 
@@ -3583,19 +4105,23 @@ func TestNewPostgreSQLScraperSemconvUnixServiceInstanceID(t *testing.T) {
 	require.NoError(t, err)
 
 	seed := strings.Join([]string{"unix", hostname, "/var/run/postgresql/.s.PGSQL.5432"}, "\x00")
-	expected := uuid.NewSHA1(otelNamespaceUUID, []byte(seed)).String()
+	expected := newServiceInstanceID(seed)
 	assert.Equal(t, expected, scraper.serviceInstanceID)
 }
 
 func TestSetupSemconvResourceBuilder(t *testing.T) {
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+
 	cfg := createDefaultConfig().(*Config)
 	cfg.AddrConfig.Endpoint = "127.0.0.1:5432"
-	serviceInstanceID := uuid.NewSHA1(otelNamespaceUUID, []byte("collector-host:5432")).String()
+	serviceInstanceID := newServiceInstanceID("collector-host:5432")
 	scraper := &postgreSQLScraper{
 		logger:            zap.NewNop(),
 		config:            cfg,
 		mb:                metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
 		serviceInstanceID: serviceInstanceID,
+		serverEndpoint:    newServerEndpoint(cfg, zap.NewNop()),
 		useOTelSemconv:    true,
 	}
 
@@ -3605,7 +4131,7 @@ func TestSetupSemconvResourceBuilder(t *testing.T) {
 
 	serverHost, ok := res.Attributes().Get("server.address")
 	require.True(t, ok)
-	assert.Equal(t, "127.0.0.1", serverHost.Str())
+	assert.Equal(t, hostname, serverHost.Str())
 
 	serverPort, ok := res.Attributes().Get("server.port")
 	require.True(t, ok)
@@ -3614,7 +4140,7 @@ func TestSetupSemconvResourceBuilder(t *testing.T) {
 	instanceID, ok := res.Attributes().Get("service.instance.id")
 	require.True(t, ok)
 	assert.Equal(t, serviceInstanceID, instanceID.Str())
-	_, err := uuid.Parse(instanceID.Str())
+	_, err = uuid.Parse(instanceID.Str())
 	require.NoError(t, err)
 
 	rb2 := scraper.mb.NewResourceBuilder()
@@ -3628,6 +4154,9 @@ func TestSetupSemconvResourceBuilder(t *testing.T) {
 }
 
 func TestServerEndpointAttributes(t *testing.T) {
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+
 	tests := []struct {
 		name            string
 		endpoint        string
@@ -3647,8 +4176,29 @@ func TestServerEndpointAttributes(t *testing.T) {
 			name:            "loopback IPv4",
 			endpoint:        "127.0.0.1:5433",
 			transport:       confignet.TransportTypeTCP,
-			expectedAddress: "127.0.0.1",
+			expectedAddress: hostname,
 			expectedPort:    5433,
+		},
+		{
+			name:            "loopback IPv6",
+			endpoint:        "[::1]:5432",
+			transport:       confignet.TransportTypeTCP,
+			expectedAddress: hostname,
+			expectedPort:    5432,
+		},
+		{
+			name:            "localhost",
+			endpoint:        "localhost:5432",
+			transport:       confignet.TransportTypeTCP,
+			expectedAddress: hostname,
+			expectedPort:    5432,
+		},
+		{
+			name:            "case-insensitive localhost",
+			endpoint:        "Localhost:5432",
+			transport:       confignet.TransportTypeTCP,
+			expectedAddress: hostname,
+			expectedPort:    5432,
 		},
 		{
 			name:            "IPv6",
@@ -3665,6 +4215,13 @@ func TestServerEndpointAttributes(t *testing.T) {
 			expectedPort:    5435,
 		},
 		{
+			name:            "Unix socket keeps a loopback-looking path",
+			endpoint:        "localhost:5432",
+			transport:       confignet.TransportTypeUnix,
+			expectedAddress: "/localhost/.s.PGSQL.5432",
+			expectedPort:    5432,
+		},
+		{
 			name:      "invalid endpoint",
 			endpoint:  "localhost",
 			transport: confignet.TransportTypeTCP,
@@ -3676,7 +4233,7 @@ func TestServerEndpointAttributes(t *testing.T) {
 			cfg := createDefaultConfig().(*Config)
 			cfg.AddrConfig.Endpoint = tt.endpoint
 			cfg.AddrConfig.Transport = tt.transport
-			address, port, err := serverEndpointAttributes(cfg)
+			address, port, err := serverEndpointAttributes(cfg, zap.NewNop())
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -3688,6 +4245,35 @@ func TestServerEndpointAttributes(t *testing.T) {
 	}
 }
 
+// TestServerAddressAgreesWithServiceInstanceSeed guards against server.address and
+// service.instance.id resolving the same endpoint differently, which would leave a
+// single resource naming two different machines.
+func TestServerAddressAgreesWithServiceInstanceSeed(t *testing.T) {
+	endpoints := []string{
+		"localhost:5432",
+		"Localhost:5432",
+		"127.0.0.1:5432",
+		"[::1]:5432",
+		"db.example.com:5432",
+		"[2001:db8::1]:5432",
+	}
+
+	for _, endpoint := range endpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.AddrConfig.Endpoint = endpoint
+
+			address, _, err := serverEndpointAttributes(cfg, zap.NewNop())
+			require.NoError(t, err)
+
+			seedHost, _, err := net.SplitHostPort(resolveServiceInstanceSeed(cfg, zap.NewNop()))
+			require.NoError(t, err)
+
+			assert.Equal(t, seedHost, address)
+		})
+	}
+}
+
 func TestSetupLegacyResourceBuilder(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	scraper := &postgreSQLScraper{
@@ -3695,6 +4281,7 @@ func TestSetupLegacyResourceBuilder(t *testing.T) {
 		config:            cfg,
 		mb:                metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
 		serviceInstanceID: "localhost:5432",
+		serverEndpoint:    newServerEndpoint(cfg, zap.NewNop()),
 		useOTelSemconv:    false,
 	}
 
@@ -3722,8 +4309,146 @@ func TestSetupLegacyResourceBuilder(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "myindex", indexName.Str())
 
-	_, hasServerAddr := res.Attributes().Get("server.address")
-	assert.False(t, hasServerAddr)
-	_, hasServerPort := res.Attributes().Get("server.port")
-	assert.False(t, hasServerPort)
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+
+	serverAddress, ok := res.Attributes().Get("server.address")
+	require.True(t, ok)
+	assert.Equal(t, hostname, serverAddress.Str())
+
+	serverPort, ok := res.Attributes().Get("server.port")
+	require.True(t, ok)
+	assert.Equal(t, int64(5432), serverPort.Int())
+}
+
+// TestServerEndpointResolvedAtConstruction guards that the endpoint is resolved once when the
+// scraper is built rather than for every resource, which is what keeps server.address consistent
+// with the service.instance.id derived from the same endpoint at the same moment.
+func TestServerEndpointResolvedAtConstruction(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.AddrConfig.Endpoint = "db.example.com:5432"
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, newDefaultClientFactory(cfg), newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	cfg.AddrConfig.Endpoint = "other.example.com:5433"
+
+	rb := scraper.mb.NewResourceBuilder()
+	scraper.setupLegacyResourceBuilder(rb, "mydb", "", "", "")
+	res := rb.Emit()
+
+	serverAddress, ok := res.Attributes().Get("server.address")
+	require.True(t, ok)
+	assert.Equal(t, "db.example.com", serverAddress.Str())
+
+	serverPort, ok := res.Attributes().Get("server.port")
+	require.True(t, ok)
+	assert.Equal(t, int64(5432), serverPort.Int())
+}
+
+// TestServerEndpointUnresolvedOmitsAttributes checks that an endpoint that cannot be parsed leaves
+// both attributes unset for the lifetime of the scraper instead of reporting empty values.
+func TestServerEndpointUnresolvedOmitsAttributes(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.AddrConfig.Endpoint = "localhost"
+	scraper := &postgreSQLScraper{
+		logger:            zap.NewNop(),
+		config:            cfg,
+		mb:                metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, receivertest.NewNopSettings(metadata.Type)),
+		serviceInstanceID: "unknown:5432",
+		serverEndpoint:    newServerEndpoint(cfg, zap.NewNop()),
+	}
+
+	rb := scraper.mb.NewResourceBuilder()
+	scraper.setupLegacyResourceBuilder(rb, "mydb", "", "", "")
+	res := rb.Emit()
+
+	_, ok := res.Attributes().Get("server.address")
+	assert.False(t, ok)
+
+	_, ok = res.Attributes().Get("server.port")
+	assert.False(t, ok)
+}
+
+func TestCollectTablesSkipsUnavailableSize(t *testing.T) {
+	c := new(mockClient)
+	c.On("getBlocksReadByTable", mock.Anything, "otel").Return(map[tableIdentifier]tableIOStats{}, nil)
+	c.On("getDatabaseTableMetrics", mock.Anything, "otel").Return(map[tableIdentifier]tableStats{
+		tableKey("otel", "public", "kept"):    {database: "otel", schema: "public", table: "kept", live: 10, size: 8192},
+		tableKey("otel", "public", "dropped"): {database: "otel", schema: "public", table: "dropped", live: 11, size: -1},
+	}, nil)
+
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	cfg.MetricsBuilderConfig.Metrics.PostgresqlSequentialScans.Enabled = true
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, newDefaultClientFactory(cfg), newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	var errs errsMux
+	numTables := scraper.collectTables(t.Context(), pcommon.NewTimestampFromTime(time.Now()), c, "otel", &errs)
+	require.NoError(t, errs.combine())
+	assert.Equal(t, int64(2), numTables)
+
+	counts := dataPointCounts(scraper.mb.Emit())
+	assert.Equal(t, 1, counts["postgresql.table.size"], "the dropped table must not report a size")
+	assert.Equal(t, 4, counts["postgresql.rows"], "both tables keep their live and dead row counts")
+	assert.Equal(t, 8, counts["postgresql.operations"])
+	assert.Equal(t, 2, counts["postgresql.table.vacuum.count"])
+	assert.Equal(t, 2, counts["postgresql.sequential_scans"])
+}
+
+func TestCollectIndexesSkipsUnavailableSize(t *testing.T) {
+	c := new(mockClient)
+	c.On("getIndexStats", mock.Anything, "otel").Return(map[indexIdentifer]indexStat{
+		indexKey("otel", "public", "t", "kept_idx"):    {database: "otel", schema: "public", table: "t", index: "kept_idx", size: 16384, scans: 9},
+		indexKey("otel", "public", "t", "dropped_idx"): {database: "otel", schema: "public", table: "t", index: "dropped_idx", size: -1, scans: 3},
+	}, nil)
+
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, newDefaultClientFactory(cfg), newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	var errs errsMux
+	scraper.collectIndexes(t.Context(), pcommon.NewTimestampFromTime(time.Now()), c, "otel", &errs)
+	require.NoError(t, errs.combine())
+
+	counts := dataPointCounts(scraper.mb.Emit())
+	assert.Equal(t, 1, counts["postgresql.index.size"], "the dropped index must not report a size")
+	assert.Equal(t, 2, counts["postgresql.index.scans"], "both indexes keep their scan count")
+}
+
+func TestCollectIndexesKeepsRowsReadBeforeError(t *testing.T) {
+	c := new(mockClient)
+	c.On("getIndexStats", mock.Anything, "otel").Return(map[indexIdentifer]indexStat{
+		indexKey("otel", "public", "t", "idx_1"): {database: "otel", schema: "public", table: "t", index: "idx_1", size: 16384, scans: 1},
+		indexKey("otel", "public", "t", "idx_2"): {database: "otel", schema: "public", table: "t", index: "idx_2", size: 16384, scans: 2},
+	}, errors.New("connection reset by peer"))
+
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	scraper, err := newPostgreSQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, newDefaultClientFactory(cfg), newCache(1), newTTLCache[string](1, time.Second), newTTLCache[explainSetupState](1, time.Second))
+	require.NoError(t, err)
+
+	var errs errsMux
+	scraper.collectIndexes(t.Context(), pcommon.NewTimestampFromTime(time.Now()), c, "otel", &errs)
+	require.ErrorContains(t, errs.combine(), "connection reset by peer")
+	require.True(t, scrapererror.IsPartialScrapeError(errs.combine()))
+
+	counts := dataPointCounts(scraper.mb.Emit())
+	assert.Equal(t, 2, counts["postgresql.index.scans"], "indexes read before the error are still reported")
+	assert.Equal(t, 2, counts["postgresql.index.size"])
+}
+
+func dataPointCounts(md pmetric.Metrics) map[string]int {
+	counts := map[string]int{}
+	for _, rm := range md.ResourceMetrics().All() {
+		for _, sm := range rm.ScopeMetrics().All() {
+			for _, m := range sm.Metrics().All() {
+				switch m.Type() {
+				case pmetric.MetricTypeSum:
+					counts[m.Name()] += m.Sum().DataPoints().Len()
+				case pmetric.MetricTypeGauge:
+					counts[m.Name()] += m.Gauge().DataPoints().Len()
+				}
+			}
+		}
+	}
+	return counts
 }

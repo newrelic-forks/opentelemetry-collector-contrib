@@ -97,6 +97,38 @@ func TestValidate(t *testing.T) {
 			expected: nil,
 		},
 		{
+			desc: "connect_database outside databases is not a config error",
+			defaultConfigModifier: func(cfg *Config) {
+				cfg.Username = "otel"
+				cfg.Password = "otel"
+				cfg.ConnectDatabase = "monitoring"
+				cfg.Databases = []string{"mydb"}
+			},
+			expected: nil,
+		},
+		{
+			desc: "empty connect_database is a config error",
+			defaultConfigModifier: func(cfg *Config) {
+				cfg.Username = "otel"
+				cfg.Password = "otel"
+				cfg.ConnectDatabase = ""
+			},
+			expected: []error{
+				errors.New(ErrEmptyConnectDatabase),
+			},
+		},
+		{
+			desc: "whitespace-only connect_database is a config error",
+			defaultConfigModifier: func(cfg *Config) {
+				cfg.Username = "otel"
+				cfg.Password = "otel"
+				cfg.ConnectDatabase = "   "
+			},
+			expected: []error{
+				errors.New(ErrEmptyConnectDatabase),
+			},
+		},
+		{
 			desc: "valid unqualified explain function name",
 			defaultConfigModifier: func(cfg *Config) {
 				cfg.Username = "otel"
@@ -154,6 +186,17 @@ func TestValidate(t *testing.T) {
 			},
 			expected: []error{
 				errors.New(ErrInvalidExplainFunctionName),
+			},
+		},
+		{
+			desc: "query plan event without top query event",
+			defaultConfigModifier: func(cfg *Config) {
+				cfg.Username = "otel"
+				cfg.Password = "otel"
+				cfg.LogsBuilderConfig.Events.DbServerQueryPlan.Enabled = true
+			},
+			expected: []error{
+				errQueryPlanWithoutTopQuery,
 			},
 		},
 	}
@@ -227,6 +270,7 @@ func TestLoadConfig(t *testing.T) {
 		expected.Password = "${env:POSTGRESQL_PASSWORD}"
 		expected.Databases = []string{"otel"}
 		expected.ExcludeDatabases = []string{"template0"}
+		expected.ConnectDatabase = "monitoring"
 		expected.ControllerConfig.CollectionInterval = 10 * time.Second
 		expected.ClientConfig = configtls.ClientConfig{
 			Insecure:           false,

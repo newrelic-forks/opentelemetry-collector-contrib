@@ -52,7 +52,7 @@ func newTimeoutTestScraper(t *testing.T, query string, cfg *Config, client sqlqu
 	s := newSQLServerScraper(
 		component.NewIDWithName(metadata.Type, "timeout-test"),
 		query,
-		sqlquery.TelemetryConfig{Logs: sqlquery.TelemetryLogsConfig{Query: true}},
+		sqlquery.TelemetryConfig{},
 		nil,
 		func(sqlquery.Db, string, *zap.Logger, sqlquery.TelemetryConfig) sqlquery.DbClient { return client },
 		receivertest.NewNopSettings(metadata.Type),
@@ -73,6 +73,10 @@ func TestValidateTimeouts(t *testing.T) {
 		"query sample timeout negative":             {mutate: func(c *Config) { c.QuerySample.Timeout = -time.Second }, wantErr: "query_sample_collection.timeout"},
 		"query sample timeout longer than interval": {mutate: func(c *Config) { c.QuerySample.Timeout = 30 * time.Second }},
 		"negative query timeout":                    {mutate: func(c *Config) { c.QueryTimeout = -time.Second }, wantErr: "query_timeout"},
+		"negative top procedure timeout": {
+			mutate:  func(c *Config) { c.TopProcedureCollection.Timeout = -time.Second },
+			wantErr: "top_procedure_collection.timeout",
+		},
 		"negative top query timeout": {
 			mutate:  func(c *Config) { c.TopQueryCollection.Timeout = -time.Second },
 			wantErr: "top_query_collection.timeout",
@@ -159,6 +163,16 @@ func TestQueryTimeoutCancelsQuerySample(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	cfg.QuerySample.Timeout = 50 * time.Millisecond
 	s := newTimeoutTestScraper(t, getSQLServerQuerySamplesQuery(), cfg, blockingRunClient())
+
+	logs, err := s.ScrapeLogs(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 0, logs.LogRecordCount())
+}
+
+func TestQueryTimeoutCancelsTopProcedure(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.TopProcedureCollection.Timeout = 50 * time.Millisecond
+	s := newTimeoutTestScraper(t, getSQLServerTopProcedureQuery(""), cfg, blockingRunClient())
 
 	logs, err := s.ScrapeLogs(t.Context())
 	require.ErrorIs(t, err, context.DeadlineExceeded)

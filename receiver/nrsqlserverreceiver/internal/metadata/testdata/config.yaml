@@ -64,9 +64,6 @@ all_set:
     sqlserver.database.operations:
       enabled: true
       attributes: ["physical_filename","logical_filename","file_type","direction"]
-    sqlserver.database.page_file.size:
-      enabled: true
-      attributes: ["db.namespace","page_file.state"]
     sqlserver.database.tempdb.space:
       enabled: true
       attributes: ["tempdb.state"]
@@ -263,16 +260,21 @@ all_set:
     sqlserver.tempdb.allocation.wait_time.total:
       enabled: true
       attributes: ["allocation.page_type"]
+    sqlserver.tempdb.allocation.waiters.count:
+      enabled: true
+      attributes: ["sqlserver.tempdb.allocation.page_type"]
     sqlserver.tempdb.contention.waiters.count:
       enabled: true
     sqlserver.tempdb.data_files.count:
       enabled: true
     sqlserver.tempdb.file.size:
       enabled: true
-      attributes: ["file_type","tempdb.file.id"]
+      attributes: ["file_type","sqlserver.tempdb.file.id"]
     sqlserver.tempdb.space.usage:
       enabled: true
       attributes: ["tempdb.space_kind"]
+    sqlserver.thread_pool.task.count:
+      enabled: true
     sqlserver.thread_pool.tasks.count:
       enabled: true
       attributes: ["task.state"]
@@ -320,11 +322,19 @@ all_set:
     sqlserver.worktable.cache.hit_ratio:
       enabled: true
   events:
+    db.server.procedure_definition:
+      enabled: true
+    db.server.query_plan:
+      enabled: true
     db.server.query_sample:
+      enabled: true
+    db.server.top_procedure:
       enabled: true
     db.server.top_query:
       enabled: true
   resource_attributes:
+    db.system.version:
+      enabled: true
     host.name:
       enabled: true
     server.address:
@@ -341,9 +351,11 @@ all_set:
       enabled: true
     sqlserver.database.name:
       enabled: true
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: true
     sqlserver.instance.name:
+      enabled: true
+    sqlserver.target.host:
       enabled: true
 reaggregate_set:
   metrics:
@@ -410,9 +422,6 @@ reaggregate_set:
     sqlserver.database.operations:
       enabled: true
       attributes: []
-    sqlserver.database.page_file.size:
-      enabled: true
-      attributes: []
     sqlserver.database.tempdb.space:
       enabled: true
       attributes: []
@@ -609,6 +618,9 @@ reaggregate_set:
     sqlserver.tempdb.allocation.wait_time.total:
       enabled: true
       attributes: []
+    sqlserver.tempdb.allocation.waiters.count:
+      enabled: true
+      attributes: []
     sqlserver.tempdb.contention.waiters.count:
       enabled: true
     sqlserver.tempdb.data_files.count:
@@ -619,6 +631,8 @@ reaggregate_set:
     sqlserver.tempdb.space.usage:
       enabled: true
       attributes: []
+    sqlserver.thread_pool.task.count:
+      enabled: true
     sqlserver.thread_pool.tasks.count:
       enabled: true
       attributes: []
@@ -666,11 +680,19 @@ reaggregate_set:
     sqlserver.worktable.cache.hit_ratio:
       enabled: true
   events:
+    db.server.procedure_definition:
+      enabled: true
+    db.server.query_plan:
+      enabled: true
     db.server.query_sample:
+      enabled: true
+    db.server.top_procedure:
       enabled: true
     db.server.top_query:
       enabled: true
   resource_attributes:
+    db.system.version:
+      enabled: true
     host.name:
       enabled: true
     server.address:
@@ -687,9 +709,11 @@ reaggregate_set:
       enabled: true
     sqlserver.database.name:
       enabled: true
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: true
     sqlserver.instance.name:
+      enabled: true
+    sqlserver.target.host:
       enabled: true
 none_set:
   metrics:
@@ -756,9 +780,6 @@ none_set:
     sqlserver.database.operations:
       enabled: false
       attributes: ["physical_filename","logical_filename","file_type","direction"]
-    sqlserver.database.page_file.size:
-      enabled: false
-      attributes: ["db.namespace","page_file.state"]
     sqlserver.database.tempdb.space:
       enabled: false
       attributes: ["tempdb.state"]
@@ -955,16 +976,21 @@ none_set:
     sqlserver.tempdb.allocation.wait_time.total:
       enabled: false
       attributes: ["allocation.page_type"]
+    sqlserver.tempdb.allocation.waiters.count:
+      enabled: false
+      attributes: ["sqlserver.tempdb.allocation.page_type"]
     sqlserver.tempdb.contention.waiters.count:
       enabled: false
     sqlserver.tempdb.data_files.count:
       enabled: false
     sqlserver.tempdb.file.size:
       enabled: false
-      attributes: ["file_type","tempdb.file.id"]
+      attributes: ["file_type","sqlserver.tempdb.file.id"]
     sqlserver.tempdb.space.usage:
       enabled: false
       attributes: ["tempdb.space_kind"]
+    sqlserver.thread_pool.task.count:
+      enabled: false
     sqlserver.thread_pool.tasks.count:
       enabled: false
       attributes: ["task.state"]
@@ -1012,11 +1038,19 @@ none_set:
     sqlserver.worktable.cache.hit_ratio:
       enabled: false
   events:
+    db.server.procedure_definition:
+      enabled: false
+    db.server.query_plan:
+      enabled: false
     db.server.query_sample:
+      enabled: false
+    db.server.top_procedure:
       enabled: false
     db.server.top_query:
       enabled: false
   resource_attributes:
+    db.system.version:
+      enabled: false
     host.name:
       enabled: false
     server.address:
@@ -1033,12 +1067,17 @@ none_set:
       enabled: false
     sqlserver.database.name:
       enabled: false
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: false
     sqlserver.instance.name:
       enabled: false
+    sqlserver.target.host:
+      enabled: false
 override_set:
   resource_attributes:
+    db.system.version:
+      enabled: true
+      override_value: "override-db.system.version"
     host.name:
       enabled: true
       override_value: "override-host.name"
@@ -1063,14 +1102,23 @@ override_set:
     sqlserver.database.name:
       enabled: true
       override_value: "override-sqlserver.database.name"
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: true
-      override_value: "override-sqlserver.host.name"
+      override_value: "standard"
     sqlserver.instance.name:
       enabled: true
       override_value: "override-sqlserver.instance.name"
+    sqlserver.target.host:
+      enabled: true
+      override_value: "override-sqlserver.target.host"
 filter_set_include:
   resource_attributes:
+    db.system.version:
+      enabled: true
+      metrics_include:
+        - regexp: ".*"
+      events_include:
+        - regexp: ".*"
     host.name:
       enabled: true
       metrics_include:
@@ -1119,13 +1167,19 @@ filter_set_include:
         - regexp: ".*"
       events_include:
         - regexp: ".*"
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: true
       metrics_include:
         - regexp: ".*"
       events_include:
         - regexp: ".*"
     sqlserver.instance.name:
+      enabled: true
+      metrics_include:
+        - regexp: ".*"
+      events_include:
+        - regexp: ".*"
+    sqlserver.target.host:
       enabled: true
       metrics_include:
         - regexp: ".*"
@@ -1133,6 +1187,12 @@ filter_set_include:
         - regexp: ".*"
 filter_set_exclude:
   resource_attributes:
+    db.system.version:
+      enabled: true
+      metrics_exclude:
+        - strict: "db.system.version-val"
+      events_exclude:
+        - strict: "db.system.version-val"
     host.name:
       enabled: true
       metrics_exclude:
@@ -1181,15 +1241,21 @@ filter_set_exclude:
         - strict: "sqlserver.database.name-val"
       events_exclude:
         - strict: "sqlserver.database.name-val"
-    sqlserver.host.name:
+    sqlserver.db.edition:
       enabled: true
       metrics_exclude:
-        - strict: "sqlserver.host.name-val"
+        - strict: "standard"
       events_exclude:
-        - strict: "sqlserver.host.name-val"
+        - strict: "standard"
     sqlserver.instance.name:
       enabled: true
       metrics_exclude:
         - strict: "sqlserver.instance.name-val"
       events_exclude:
         - strict: "sqlserver.instance.name-val"
+    sqlserver.target.host:
+      enabled: true
+      metrics_exclude:
+        - strict: "sqlserver.target.host-val"
+      events_exclude:
+        - strict: "sqlserver.target.host-val"

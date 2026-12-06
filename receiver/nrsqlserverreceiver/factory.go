@@ -12,14 +12,20 @@ import (
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
-	_ "github.com/microsoft/go-mssqldb"                     // register Db driver
-	_ "github.com/microsoft/go-mssqldb/integratedauth/krb5" // register Db driver
+	mssql "github.com/microsoft/go-mssqldb"
+	_ "github.com/microsoft/go-mssqldb/azuread"             // register "azuresql" driver for Azure AD / managed identity auth
+	_ "github.com/microsoft/go-mssqldb/integratedauth/krb5" // register Kerberos driver
+	"github.com/microsoft/go-mssqldb/msdsn"
 	sqlquery "github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrsqlquery"
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrsqlserverreceiver/internal/metadata"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/scraper"
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
+	"go.uber.org/zap"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/config/configdbauth"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/dbauth"
 )
 
 var errConfigNotSQLServer = errors.New("config was not a sqlserver receiver config")
@@ -62,6 +68,12 @@ func createDefaultConfig() component.Config {
 			TopQueryCount:       250,
 			CollectionInterval:  time.Minute,
 			Timeout:             5 * time.Second,
+		},
+		TopProcedureCollection: TopProcedureCollection{
+			MaxProcedureSampleCount: 1000,
+			TopProcedureCount:       250,
+			CollectionInterval:      time.Minute,
+			Timeout:                 5 * time.Second,
 		},
 		QueryTimeout: time.Minute,
 	}
@@ -110,10 +122,6 @@ func setupQueries(cfg *Config) []string {
 		queries = append(queries, getSQLServerProcessCountQuery(cfg.InstanceName))
 	}
 
-	if cfg.Metrics.SqlserverDatabasePageFileSize.Enabled {
-		queries = append(queries, getSQLServerDatabasePageFileQuery(cfg.InstanceName))
-	}
-
 	if isThreadPoolQueryEnabled(&cfg.Metrics) {
 		queries = append(queries, getSQLServerThreadPoolQuery(cfg.InstanceName))
 	}
@@ -124,6 +132,14 @@ func setupQueries(cfg *Config) []string {
 
 	if isTempDBQueryEnabled(&cfg.Metrics) {
 		queries = append(queries, getSQLServerTempDBQuery(cfg.InstanceName))
+	}
+
+	if isTempDBSpaceQueryEnabled(&cfg.Metrics) {
+		queries = append(queries, getSQLServerTempDBSpaceQuery())
+	}
+
+	if isTempDBContentionQueryEnabled(&cfg.Metrics) {
+		queries = append(queries, getSQLServerTempDBContentionQuery())
 	}
 
 	if cfg.Metrics.SqlserverTempdbFileSize.Enabled {
@@ -233,7 +249,8 @@ func isWorkerThreadsQueryEnabled(metrics *metadata.MetricsConfig) bool {
 		return false
 	}
 	return metrics.SqlserverWorkerRequestCount.Enabled ||
-		metrics.SqlserverWorkerThreadCount.Enabled
+		metrics.SqlserverWorkerThreadCount.Enabled ||
+		metrics.SqlserverThreadPoolTaskCount.Enabled
 }
 
 func isTempDBQueryEnabled(metrics *metadata.MetricsConfig) bool {
@@ -246,6 +263,22 @@ func isTempDBQueryEnabled(metrics *metadata.MetricsConfig) bool {
 		metrics.SqlserverTempdbSpaceUsage.Enabled
 }
 
+func isTempDBSpaceQueryEnabled(metrics *metadata.MetricsConfig) bool {
+	if metrics == nil {
+		return false
+	}
+
+	return metrics.SqlserverDatabaseTempdbSpace.Enabled
+}
+
+func isTempDBContentionQueryEnabled(metrics *metadata.MetricsConfig) bool {
+	if metrics == nil {
+		return false
+	}
+
+	return metrics.SqlserverTempdbAllocationWaitersCount.Enabled
+}
+
 func setupLogQueries(cfg *Config) []string {
 	var queries []string
 
@@ -253,8 +286,14 @@ func setupLogQueries(cfg *Config) []string {
 		queries = append(queries, getSQLServerQuerySamplesQuery())
 	}
 
+	// db.server.query_plan is sourced from the same query as db.server.top_query and only splits the
+	// plan out of it, so it is collected as part of top query collection rather than on its own.
 	if cfg.Events.DbServerTopQuery.Enabled {
 		queries = append(queries, getSQLServerQueryTextAndPlanQuery())
+	}
+
+	if cfg.Events.DbServerTopProcedure.Enabled {
+		queries = append(queries, getSQLServerTopProcedureQuery(cfg.InstanceName))
 	}
 
 	return queries
@@ -264,6 +303,11 @@ func setupLogQueries(cfg *Config) []string {
 func getDBConnectionString(config *Config) string {
 	if config.DataSource != "" {
 		return config.DataSource
+	}
+	if !config.DBAuth.IsEmpty() {
+		// The credential provider supplies secrets at connection time. Keep the
+		// username in the DSN because providers may use it as mint input.
+		return fmt.Sprintf("server=%s;user id=%s;port=%d", config.Server, config.Username, config.Port)
 	}
 	return fmt.Sprintf("server=%s;user id=%s;password=%s;port=%d", config.Server, config.Username, string(config.Password), config.Port)
 }
@@ -309,13 +353,22 @@ type dbProvider struct {
 	dsn         string
 	pool        ConnectionPool
 	numScrapers int
+	dbAuthID    configdbauth.ID
 
-	mu       sync.Mutex
-	db       *sql.DB
-	openErr  error
-	opened   bool
-	closed   bool
-	closeErr error
+	mu                      sync.Mutex
+	db                      *sql.DB
+	openErr                 error
+	opened                  bool
+	closed                  bool
+	closeErr                error
+	dbVersion               *string
+	dbEdition               *string
+	instanceInfoErrReported bool
+
+	// credentialProvider is set by start() when db_auth is configured.
+	credentialProvider dbauth.Provider
+	startOnce          sync.Once
+	startErr           error
 }
 
 var errDBProviderClosed = errors.New("connection pool is closed")
@@ -325,13 +378,43 @@ func newDBProvider(cfg *Config, numScrapers int) *dbProvider {
 		dsn:         getDBConnectionString(cfg),
 		pool:        cfg.ConnectionPool,
 		numScrapers: numScrapers,
+		dbAuthID:    cfg.DBAuth,
 	}
+}
+
+// start resolves the database credential provider referenced by dbAuthID. It is
+// idempotent and safe for concurrent calls: the extension is
+// looked up exactly once, and the result (credential or error) is cached.
+// start must be called before the first getDB() when db_auth is configured.
+func (p *dbProvider) start(host component.Host) error {
+	if p.dbAuthID.IsEmpty() {
+		return nil
+	}
+	p.startOnce.Do(func() {
+		credentialProvider, err := p.dbAuthID.GetProvider(host.GetExtensions())
+		if err != nil {
+			p.startErr = err
+			return
+		}
+		// Write under p.mu so getDB() can safely read the resolved provider.
+		p.mu.Lock()
+		p.credentialProvider = credentialProvider
+		p.mu.Unlock()
+	})
+	return p.startErr
 }
 
 // getDB lazily opens and configures the shared pool, returning the same
 // *sql.DB on every call. It satisfies sqlquery.DbProviderFunc. Once the
 // provider has been closed it refuses to open a new pool, so a pool can never
 // be created after close and leaked.
+//
+// Three connection modes are supported:
+//   - db_auth provider set: uses mssql.NewSecurityTokenConnector so a fresh
+//     credential is fetched for every new physical connection.
+//   - DSN fedauth (datasource contains "fedauth="): opens with the "azuresql"
+//     driver, which handles token acquisition internally.
+//   - Default: opens with the "sqlserver" driver (SQL auth or Kerberos).
 func (p *dbProvider) getDB() (*sql.DB, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -341,12 +424,59 @@ func (p *dbProvider) getDB() (*sql.DB, error) {
 	}
 	if !p.opened {
 		p.opened = true
-		p.db, p.openErr = sql.Open("sqlserver", p.dsn)
-		if p.openErr == nil {
+		dsnConfig, dsnErr := msdsn.Parse(p.dsn)
+		switch {
+		case p.credentialProvider != nil:
+			// Mode 1: token injected by the configured database credential provider.
+			// mssql.NewSecurityTokenConnector calls the provider for every new
+			// physical connection, so expiring credentials are refreshed.
+			if dsnErr != nil {
+				p.openErr = fmt.Errorf("failed to parse DSN for credential connector: %w", dsnErr)
+				break
+			}
+			credentialProvider := p.credentialProvider
+			endpoint := dsnConfig.Host
+			if dsnConfig.Port != 0 {
+				endpoint = fmt.Sprintf("%s:%d", endpoint, dsnConfig.Port)
+			}
+			username := dsnConfig.User
+			connector, err := mssql.NewSecurityTokenConnector(dsnConfig,
+				func(ctx context.Context) (string, error) {
+					credential, credentialErr := credentialProvider.GetCredential(ctx, dbauth.Request{
+						Endpoint: endpoint,
+						Username: username,
+					})
+					if credentialErr != nil {
+						return "", credentialErr
+					}
+					if credential == nil {
+						return "", errors.New("credential provider returned a nil credential")
+					}
+					return credential.Secret, nil
+				},
+			)
+			if err != nil {
+				p.openErr = fmt.Errorf("failed to create SQL credential connector: %w", err)
+				break
+			}
+			p.db = sql.OpenDB(connector)
+		case dsnErr == nil && hasFedAuth(dsnConfig):
+			// Mode 2: DSN-based fedauth; the azuresql driver handles token
+			// acquisition internally using the fedauth= parameter value.
+			p.db, p.openErr = sql.Open("azuresql", p.dsn)
+		default:
+			// Mode 3: SQL Server auth or Kerberos (existing behavior).
+			p.db, p.openErr = sql.Open("sqlserver", p.dsn)
+		}
+		if p.openErr == nil && p.db != nil {
 			setConnectionPoolSettings(p.db, p.pool, p.numScrapers)
 		}
 	}
 	return p.db, p.openErr
+}
+
+func hasFedAuth(config msdsn.Config) bool {
+	return config.Parameters["fedauth"] != ""
 }
 
 // close closes the shared pool. It is idempotent and safe to call on a nil
@@ -367,6 +497,48 @@ func (p *dbProvider) close() error {
 		p.closeErr = p.db.Close()
 	}
 	return p.closeErr
+}
+
+// detectInstanceInfo lazily queries ProductVersion and Edition in one round-trip and caches both.
+// Returns (version, edition string, resolved bool): resolved=true means a definitive answer
+// was reached and the caller should nil out its instanceInfoFunc. resolved=false means a
+// transient error; the caller should retry next interval.
+func (p *dbProvider) detectInstanceInfo(ctx context.Context, logger *zap.Logger) (string, string, bool) {
+	p.mu.Lock()
+	if p.dbVersion != nil && p.dbEdition != nil {
+		v, e := *p.dbVersion, *p.dbEdition
+		p.mu.Unlock()
+		return v, e, true
+	}
+	db := p.db
+	errReported := p.instanceInfoErrReported
+	p.mu.Unlock()
+
+	v, e, err := detectSQLServerInstanceInfo(ctx, db)
+	if v != nil && e != nil {
+		if *v == "" {
+			logger.Warn("failed to detect SQL Server version: SERVERPROPERTY returned NULL; db.system.version will not be set")
+		}
+		if *e == "" {
+			logger.Warn("failed to detect SQL Server edition: SERVERPROPERTY returned NULL; sqlserver.db.edition will not be set")
+		}
+		p.mu.Lock()
+		p.dbVersion = v
+		p.dbEdition = e
+		p.mu.Unlock()
+		return *v, *e, true
+	}
+	if err != nil {
+		if !errReported {
+			logger.Warn("failed to detect SQL Server instance info; db.system.version and sqlserver.db.edition will not be set; will retry", zap.Error(err))
+			p.mu.Lock()
+			p.instanceInfoErrReported = true
+			p.mu.Unlock()
+		} else {
+			logger.Debug("failed to detect SQL Server instance info; retrying next interval", zap.Error(err))
+		}
+	}
+	return "", "", false
 }
 
 // setConnectionPoolSettings applies the configured pool settings, falling back
@@ -436,6 +608,14 @@ func setupSQLServerScrapers(params receiver.Settings, cfg *Config) ([]*sqlServer
 			cfg,
 			cache)
 
+		if isInstanceInfoEnabled(&cfg.MetricsBuilderConfig.ResourceAttributes) {
+			sqlServerScraper.instanceInfoFunc = provider.detectInstanceInfo
+		}
+
+		if !cfg.DBAuth.IsEmpty() {
+			sqlServerScraper.startProviderFunc = provider.start
+		}
+
 		scrapers = append(scrapers, sqlServerScraper)
 	}
 
@@ -453,6 +633,11 @@ func setupSQLServerLogsScrapers(params receiver.Settings, cfg *Config) ([]*sqlSe
 	}
 
 	queries := setupLogQueries(cfg)
+
+	if cfg.Events.DbServerProcedureDefinition.Enabled &&
+		!cfg.Events.DbServerTopProcedure.Enabled {
+		params.Logger.Warn("db.server.procedure_definition is enabled but db.server.top_procedure is not — no definition events will be emitted")
+	}
 
 	if len(queries) == 0 {
 		params.Logger.Info("No direct connection will be made to the SQL Server: No logs are enabled requiring it.")
@@ -478,6 +663,12 @@ func setupSQLServerLogsScrapers(params receiver.Settings, cfg *Config) ([]*sqlSe
 			cache = newCache(1)
 		}
 
+		if query == getSQLServerTopProcedureQuery(cfg.InstanceName) {
+			// every candidate row caches 7 counters, and multiply by 2 so that a procedure
+			// dropping out of one scrape's sample still has its previous values on the next.
+			cache = newCache(int(cfg.TopProcedureCollection.MaxProcedureSampleCount * 7 * 2))
+		}
+
 		sqlServerScraper := newSQLServerScraper(id, query,
 			sqlquery.TelemetryConfig{},
 			provider.getDB,
@@ -485,6 +676,14 @@ func setupSQLServerLogsScrapers(params receiver.Settings, cfg *Config) ([]*sqlSe
 			params,
 			cfg,
 			cache)
+
+		if isInstanceInfoEnabled(&cfg.LogsBuilderConfig.ResourceAttributes) {
+			sqlServerScraper.instanceInfoFunc = provider.detectInstanceInfo
+		}
+
+		if !cfg.DBAuth.IsEmpty() {
+			sqlServerScraper.startProviderFunc = provider.start
+		}
 
 		scrapers = append(scrapers, sqlServerScraper)
 	}
@@ -590,7 +789,6 @@ func isPerfCounterQueryEnabled(metrics *metadata.MetricsConfig) bool {
 		metrics.SqlserverDatabaseExecutionErrors.Enabled ||
 		metrics.SqlserverDatabaseFullScanRate.Enabled ||
 		metrics.SqlserverDatabaseTransactionsActive.Enabled ||
-		metrics.SqlserverDatabaseTempdbSpace.Enabled ||
 		metrics.SqlserverDatabaseTempdbVersionStoreSize.Enabled ||
 		metrics.SqlserverDeadlockRate.Enabled ||
 		metrics.SqlserverErrorRate.Enabled ||
@@ -650,4 +848,13 @@ func isWaitStatsQueryEnabled(metrics *metadata.MetricsConfig) bool {
 
 	return metrics.SqlserverOsWaitDuration.Enabled ||
 		metrics.SqlserverOsWaitTasksCount.Enabled
+}
+
+// isInstanceInfoEnabled returns true when either db.system.version or sqlserver.db.edition
+// is enabled — both are fetched in a single query so either flag activates the detection.
+func isInstanceInfoEnabled(resourceAttrs *metadata.ResourceAttributesConfig) bool {
+	if resourceAttrs == nil {
+		return false
+	}
+	return resourceAttrs.DbSystemVersion.Enabled || resourceAttrs.SqlserverDbEdition.Enabled
 }

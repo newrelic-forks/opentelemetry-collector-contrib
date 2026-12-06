@@ -4,6 +4,7 @@
 package nrsqlserverreceiver // import "github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrsqlserverreceiver"
 
 import (
+	"database/sql"
 	_ "embed"
 	"fmt"
 	"slices"
@@ -73,12 +74,7 @@ FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS vfs'
 EXEC sp_executesql @SqlStatement
 `
 
-func getSQLServerDatabaseIOQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("WHERE @@SERVERNAME = ''%s''", instanceName)
-		return fmt.Sprintf(sqlServerDatabaseIOQuery, whereClause)
-	}
-
+func getSQLServerDatabaseIOQuery(_ string) string {
 	return fmt.Sprintf(sqlServerDatabaseIOQuery, "")
 }
 
@@ -173,7 +169,6 @@ SELECT DISTINCT
 			,'Logical Connections'
 			,'Temp Tables Creation Rate'
 			,'Temp Tables For Destruction'
-			,'Free Space in tempdb (KB)'
 			,'Version Store Size (KB)'
 			,'Version Generation rate (KB/s)'
 			,'Version Cleanup rate (KB/s)'
@@ -283,6 +278,8 @@ SELECT DISTINCT
 				,'Latch Waits/sec'
 				,'Lock Requests/sec'
 				,'Lock Wait Time (ms)'
+				,'Average Wait Time (ms)'
+				,'Average Wait Time Base'
 			)
 		)
 )
@@ -326,7 +323,11 @@ SELECT
 	,pc.[object_name] AS [object]
 	,pc.[counter_name] AS [counter]
 	,CASE pc.[instance_name] WHEN '_Total' THEN 'Total' ELSE ISNULL(pc.[instance_name],'') END AS [instance]
+	-- [instance] renames the _Total aggregate to Total, which a real database could also
+	-- be called, so carry the unmodified name for telling the two apart.
+	,ISNULL(pc.[instance_name],'') AS [instance_raw]
 	,CAST(CASE WHEN pc.[cntr_type] = 537003264 AND pc1.[cntr_value] > 0 THEN (pc.[cntr_value] * 1.0) / (pc1.[cntr_value] * 1.0) * 100 ELSE pc.[cntr_value] END AS float(10)) AS [value]
+	,pc.[cntr_value] AS [raw_value]
 	,CAST(pc.[cntr_type] AS varchar(25)) AS [counter_type]
 FROM @PCounters AS pc
 LEFT OUTER JOIN @PCounters AS pc1
@@ -339,18 +340,17 @@ LEFT OUTER JOIN @PCounters AS pc1
 	AND pc.[instance_name] = pc1.[instance_name]
 	AND pc1.[counter_name] LIKE '%base'
 WHERE
-	pc.[counter_name] NOT LIKE '% base'
+	(
+		pc.[counter_name] NOT LIKE '% base'
+		-- Average Wait Time (ms) only becomes an average once divided by this base
+		-- counter, so it has to survive the filter that drops the other bases.
+		OR pc.[counter_name] = 'Average Wait Time Base'
+	)
 {filter_instance_name}
 OPTION(RECOMPILE)
 `
 
-func getSQLServerPerformanceCounterQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerPerformanceCountersQuery)
-	}
-
+func getSQLServerPerformanceCounterQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerPerformanceCountersQuery)
 }
@@ -453,13 +453,15 @@ SELECT
 EXEC sp_executesql @SqlStatement
 `
 
-func getSQLServerPropertiesQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("WHERE @@SERVERNAME = ''%s''", instanceName)
-		return fmt.Sprintf(sqlServerProperties, whereClause)
-	}
-
+func getSQLServerPropertiesQuery(_ string) string {
 	return fmt.Sprintf(sqlServerProperties, "")
+}
+
+//go:embed templates/topProcedureQuery.tmpl
+var sqlServerTopProcedureQueryTemplate string
+
+func getSQLServerTopProcedureQuery(_ string) string {
+	return fmt.Sprintf(sqlServerTopProcedureQueryTemplate, "")
 }
 
 //go:embed templates/dbQueryAndTextQuery.tmpl
@@ -1115,13 +1117,7 @@ ELSE
 {filter_instance_name};
 `
 
-func getSQLServerWaitStatsQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerWaitStatsQuery)
-	}
-
+func getSQLServerWaitStatsQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerWaitStatsQuery)
 }
@@ -1163,13 +1159,7 @@ ELSE BEGIN -- Instance-level editions (on-premises, managed instance)
 END
 `
 
-func getSQLServerDatabaseSizeQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerDatabaseSizeQuery)
-	}
-
+func getSQLServerDatabaseSizeQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerDatabaseSizeQuery)
 }
@@ -1198,13 +1188,7 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerOSMemoryQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerOSMemoryQuery)
-	}
-
+func getSQLServerOSMemoryQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerOSMemoryQuery)
 }
@@ -1233,13 +1217,7 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerOSDiskQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerOSDiskQuery)
-	}
-
+func getSQLServerOSDiskQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerOSDiskQuery)
 }
@@ -1263,13 +1241,7 @@ WHERE scheduler_id < 255
 {filter_instance_name};
 `
 
-func getSQLServerOSSchedulerRunnableTasksQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerOSSchedulerRunnableTasksQuery)
-	}
-
+func getSQLServerOSSchedulerRunnableTasksQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerOSSchedulerRunnableTasksQuery)
 }
@@ -1307,54 +1279,9 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerProcessCountQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerProcessCountQuery)
-	}
-
+func getSQLServerProcessCountQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerProcessCountQuery)
-}
-
-// One row per online user database; receiver derives "used" as total - free.
-// UNION ALL because the sqlquery client only reads the first result set.
-const sqlServerDatabasePageFileQuery = `
-SET DEADLOCK_PRIORITY -10;
-IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,8) BEGIN
-	DECLARE @ErrorMessage AS nvarchar(500) = 'Connection string Server:' + @@ServerName + ',Database:' + DB_NAME() + ' is not supported for sqlserver.database.page_file.size (Azure SQL Database does not allow cross-database 3-part naming).';
-	RAISERROR (@ErrorMessage,11,1)
-	RETURN
-END
-
-DECLARE @SQL nvarchar(max) = N'';
-
-SELECT @SQL = @SQL +
-	CASE WHEN @SQL = N'' THEN N'' ELSE N' UNION ALL ' END +
-	N'SELECT ''' + REPLACE(name, '''', '''''') + N''' AS [db_name], ' +
-	N'CAST(SUM(a.total_pages) * 8 * 1024 AS BIGINT) AS [reserved_space_bytes], ' +
-	N'CAST((SUM(a.total_pages) - SUM(a.used_pages)) * 8 * 1024 AS BIGINT) AS [reserved_space_not_used_bytes] ' +
-	N'FROM ' + QUOTENAME(name) + N'.sys.partitions p WITH (NOLOCK) ' +
-	N'INNER JOIN ' + QUOTENAME(name) + N'.sys.allocation_units a WITH (NOLOCK) ON p.partition_id = a.container_id'
-FROM sys.databases WITH (NOLOCK)
-WHERE database_id > 4  -- Exclude system databases (master, tempdb, model, msdb)
-	AND state = 0  -- Online only
-	AND name NOT IN ('rdsadmin', 'distribution', 'model_msdb', 'model_replicatedmaster')
-{filter_instance_name};
-
-IF @SQL <> N'' EXEC sp_executesql @SQL;
-`
-
-func getSQLServerDatabasePageFileQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerDatabasePageFileQuery)
-	}
-
-	r := strings.NewReplacer("{filter_instance_name}", "")
-	return r.Replace(sqlServerDatabasePageFileQuery)
 }
 
 // Single-row snapshot of worker / task / scheduler state for thread-pool diagnostics.
@@ -1403,17 +1330,14 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerThreadPoolQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerThreadPoolQuery)
-	}
-
+func getSQLServerThreadPoolQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerThreadPoolQuery)
 }
 
+// sqlServerWorkerThreadsQuery queries sys.dm_os_schedulers for worker thread counts, and
+// sys.dm_os_waiting_tasks for the live count of tasks queued behind the worker-thread pool
+// (wait_type = 'THREADPOOL').
 const sqlServerWorkerThreadsQuery string = `
 SET DEADLOCK_PRIORITY -10;
 IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,5,8) BEGIN
@@ -1431,6 +1355,8 @@ SELECT
 	,si.max_workers_count - SUM(s.active_workers_count) AS [available_threads]
 	,SUM(s.runnable_tasks_count) AS [waiting_for_cpu_threads]
 	,SUM(s.work_queue_count) AS [requests_waiting_for_threads]
+	,SUM(s.current_tasks_count) AS [current_tasks]
+	,(SELECT COUNT(*) FROM sys.dm_os_waiting_tasks WITH (NOLOCK) WHERE wait_type = 'THREADPOOL') AS [tasks_waiting_for_threadpool]
 FROM sys.dm_os_schedulers s
 CROSS JOIN sys.dm_os_sys_info si
 WHERE s.status = 'VISIBLE ONLINE'
@@ -1439,13 +1365,7 @@ GROUP BY si.max_workers_count
 OPTION(RECOMPILE)
 `
 
-func getSQLServerWorkerThreadsQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerWorkerThreadsQuery)
-	}
-
+func getSQLServerWorkerThreadsQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerWorkerThreadsQuery)
 }
@@ -1508,18 +1428,15 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerTempDBQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerTempDBQuery)
-	}
-
+func getSQLServerTempDBQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerTempDBQuery)
 }
 
-// One row per tempdb data/log file.
+// sqlServerTempDBFileQuery returns one row per tempdb data/log file. Reads from
+// tempdb.sys.database_files, not sys.master_files: for tempdb specifically, sys.master_files.size
+// reflects the configured startup size, not the current size after autogrowth, since tempdb is
+// recreated from scratch on every server restart.
 const sqlServerTempDBFileQuery = `
 SET DEADLOCK_PRIORITY -10;
 IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,8) BEGIN
@@ -1534,20 +1451,86 @@ SELECT
 	CAST(file_id AS BIGINT) AS [file_id],
 	CASE type WHEN 0 THEN 'data' WHEN 1 THEN 'log' ELSE 'other' END AS [file_type],
 	CAST(size AS BIGINT) * 8 * 1024 AS [size_bytes]
-FROM sys.master_files WITH (NOLOCK)
-WHERE database_id = 2 AND type IN (0, 1)
+FROM tempdb.sys.database_files WITH (NOLOCK)
+WHERE type IN (0, 1)
 {filter_instance_name};
 `
 
-func getSQLServerTempDBFileQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerTempDBFileQuery)
-	}
-
+func getSQLServerTempDBFileQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerTempDBFileQuery)
+}
+
+// sqlServerTempDBSpaceQuery returns a single row of tempdb space usage from
+// tempdb.sys.dm_db_file_space_usage, broken down into a mutually exclusive partition:
+// user_objects/internal_objects/version_store/free/mixed_extents.
+const sqlServerTempDBSpaceQuery string = `
+SET DEADLOCK_PRIORITY -10;
+IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,8) BEGIN
+	DECLARE @ErrorMessage AS nvarchar(500) = 'Connection string Server:' + @@ServerName + ',Database:' + DB_NAME() + ' is not supported for sqlserver.tempdb.* metrics.';
+	RAISERROR (@ErrorMessage,11,1)
+	RETURN
+END
+;
+SELECT
+	'sqlserver_tempdb' AS [measurement],
+	REPLACE(@@SERVERNAME,'\',':') AS [sql_instance],
+	CAST(SUM(user_object_reserved_page_count)     AS BIGINT) * 8 AS kb_user_objects,
+	CAST(SUM(internal_object_reserved_page_count) AS BIGINT) * 8 AS kb_internal_objects,
+	CAST(SUM(version_store_reserved_page_count)   AS BIGINT) * 8 AS kb_version_store,
+	CAST(SUM(unallocated_extent_page_count)       AS BIGINT) * 8 AS kb_free,
+	CAST(SUM(mixed_extent_page_count)             AS BIGINT) * 8 AS kb_mixed_extents
+FROM tempdb.sys.dm_db_file_space_usage WITH (NOLOCK)
+`
+
+func getSQLServerTempDBSpaceQuery() string {
+	return sqlServerTempDBSpaceQuery
+}
+
+// sqlServerTempDBContentionQuery returns tempdb page latch waiters by page type (GAM/SGAM/PFS/
+// other), classified from the page number in resource_description. Uses sys.dm_os_waiting_tasks
+// (point-in-time) rather than sys.dm_os_wait_stats (cumulative, keyed by wait_type not resource).
+const sqlServerTempDBContentionQuery string = `
+SET DEADLOCK_PRIORITY -10;
+IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,8) BEGIN
+	DECLARE @ErrorMessage AS nvarchar(500) = 'Connection string Server:' + @@ServerName + ',Database:' + DB_NAME() + ' is not supported for sqlserver.tempdb.allocation.* metrics.';
+	RAISERROR (@ErrorMessage,11,1)
+	RETURN
+END
+;
+WITH
+tempdb_pagelatch_waits AS (
+	SELECT
+		TRY_CAST(PARSENAME(REPLACE(wt.resource_description, ':', '.'), 1) AS BIGINT) AS page_id
+	FROM sys.dm_os_waiting_tasks AS wt WITH (NOLOCK)
+	WHERE wt.wait_type LIKE 'PAGELATCH_%'
+	  AND wt.resource_description LIKE '2:%'
+),
+valid_pages AS (
+	SELECT page_id FROM tempdb_pagelatch_waits WHERE page_id IS NOT NULL
+),
+classified AS (
+	SELECT
+		CASE
+			WHEN page_id = 1 OR page_id % 8088 = 0 THEN 'pfs'
+			WHEN page_id = 2 OR page_id % 511232 = 0 THEN 'gam'
+			WHEN page_id = 3 OR page_id % 511232 = 1 THEN 'sgam'
+			ELSE 'other'
+		END AS page_type
+	FROM valid_pages
+)
+SELECT
+	'sqlserver_tempdb_contention' AS [measurement],
+	REPLACE(@@SERVERNAME,'\',':') AS [sql_instance],
+	CAST(ISNULL(SUM(CASE WHEN page_type = 'gam' THEN 1 ELSE 0 END), 0) AS BIGINT) AS gam_waiters,
+	CAST(ISNULL(SUM(CASE WHEN page_type = 'sgam' THEN 1 ELSE 0 END), 0) AS BIGINT) AS sgam_waiters,
+	CAST(ISNULL(SUM(CASE WHEN page_type = 'pfs' THEN 1 ELSE 0 END), 0) AS BIGINT) AS pfs_waiters,
+	CAST(ISNULL(SUM(CASE WHEN page_type = 'other' THEN 1 ELSE 0 END), 0) AS BIGINT) AS other_waiters
+FROM classified
+`
+
+func getSQLServerTempDBContentionQuery() string {
+	return sqlServerTempDBContentionQuery
 }
 
 // One row per Availability Group on this instance. Returns zero rows if Always-On is not configured.
@@ -1572,12 +1555,7 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerFailoverClusterAGQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerFailoverClusterAGQuery)
-	}
+func getSQLServerFailoverClusterAGQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerFailoverClusterAGQuery)
 }
@@ -1605,12 +1583,7 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerFailoverClusterReplicaQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerFailoverClusterReplicaQuery)
-	}
+func getSQLServerFailoverClusterReplicaQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerFailoverClusterReplicaQuery)
 }
@@ -1641,12 +1614,7 @@ WHERE 1=1
 {filter_instance_name};
 `
 
-func getSQLServerFailoverClusterReplicaDatabaseQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerFailoverClusterReplicaDatabaseQuery)
-	}
+func getSQLServerFailoverClusterReplicaDatabaseQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerFailoverClusterReplicaDatabaseQuery)
 }
@@ -1674,12 +1642,7 @@ WHERE tat.transaction_type IN (1,2,4)
 {filter_instance_name};
 `
 
-func getSQLServerLongestRunningTransactionQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerLongestRunningTransactionQuery)
-	}
+func getSQLServerLongestRunningTransactionQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerLongestRunningTransactionQuery)
 }
@@ -1741,7 +1704,7 @@ BEGIN
 	BEGIN TRY
 		DECLARE db_cursor CURSOR LOCAL FAST_FORWARD FOR
 			SELECT [name] FROM sys.databases WITH (NOLOCK)
-			WHERE [state] = 0 AND [database_id] > 4; -- exclude system databases
+			WHERE [state] = 0 AND [database_id] > 4{database_filter AND [name]}; -- exclude system databases
 		OPEN db_cursor;
 		FETCH NEXT FROM db_cursor INTO @dbname;
 		WHILE @@FETCH_STATUS = 0
@@ -1796,13 +1759,7 @@ BEGIN
 END
 `
 
-func getSQLServerIndexPhysicalStatsQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("WHERE @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerIndexPhysicalStatsQuery)
-	}
-
+func getSQLServerIndexPhysicalStatsQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerIndexPhysicalStatsQuery)
 }
@@ -1843,13 +1800,7 @@ ORDER BY ag.[name], ar.[replica_server_name], DB_NAME(sec.[database_id]);'
 EXEC sp_executesql @SqlStatement;
 `
 
-func getSQLServerAvailabilityGroupQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\n\tAND @@SERVERNAME = ''%s''", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerAvailabilityGroupQuery)
-	}
-
+func getSQLServerAvailabilityGroupQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerAvailabilityGroupQuery)
 }
@@ -1885,13 +1836,7 @@ WHERE 1=1
 OPTION(RECOMPILE)
 `
 
-func getSQLServerCPUMemoryQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = '%s'", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerCPUMemoryQuery)
-	}
-
+func getSQLServerCPUMemoryQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerCPUMemoryQuery)
 }
@@ -1955,13 +1900,52 @@ OPTION(RECOMPILE)'
 EXEC sp_executesql @SqlStatement
 `
 
-func getSQLServerDiskIOQuery(instanceName string) string {
-	if instanceName != "" {
-		whereClause := fmt.Sprintf("\tAND @@SERVERNAME = ''%s''", instanceName)
-		r := strings.NewReplacer("{filter_instance_name}", whereClause)
-		return r.Replace(sqlServerDiskIOQuery)
-	}
-
+func getSQLServerDiskIOQuery(_ string) string {
 	r := strings.NewReplacer("{filter_instance_name}", "")
 	return r.Replace(sqlServerDiskIOQuery)
+}
+
+const (
+	// fullQueryTextWindowChars is how many characters before the statement the returned text keeps. It bounds the
+	// batch text per row, so the worst case per scrape is about max_query_sample_count * (window + head + statement)
+	// characters, about 82 MB at 1,000 rows for ASCII text, whatever the size of the batch. The comment that
+	// precedes a statement and the tags next to it sit within it; the normalized hash does not depend on them. In
+	// observed workloads the nearest comment was at most 28,670 characters before its statement.
+	fullQueryTextWindowChars = 65536
+	// fullQueryTextHeadChars is how many leading characters of the batch come back when the window starts after the
+	// batch start. The comment tags are read from the leading block comments of the batch, which the window can leave
+	// out; observed leading comments start at the first characters of the batch. A quarter of the window is a sizing
+	// choice, not a measured ratio.
+	fullQueryTextHeadChars = 16384
+	// colFullQueryTextHead is the column that carries those leading characters, empty when the window starts at the batch start.
+	colFullQueryTextHead = "full_query_text_head"
+)
+
+// fullQueryTextArgs returns the named parameters the top-query and query-sample templates use to bound
+// the batch text they return.
+func fullQueryTextArgs(collect bool) []any {
+	collectFullText := 0
+	if collect {
+		collectFullText = 1
+	}
+	return []any{
+		sql.Named("collectFullText", collectFullText),
+		sql.Named("windowChars", int64(fullQueryTextWindowChars)),
+		sql.Named("headChars", int64(fullQueryTextHeadChars)),
+	}
+}
+
+// commentSourceText returns the text whose leading block comments hold the comment tags: the preamble that
+// precedes the statement, or the head of the batch when the text came back as a window that no longer starts at
+// the batch start.
+func commentSourceText(fullText, head string, statementStartOffset int) string {
+	if head != "" {
+		return stripParameterDeclarations(head)
+	}
+	if statementStartOffset > 0 {
+		if startPos := utf16OffsetToBytePos(fullText, statementStartOffset); startPos < len(fullText) {
+			return stripParameterDeclarations(fullText[:startPos])
+		}
+	}
+	return fullText
 }

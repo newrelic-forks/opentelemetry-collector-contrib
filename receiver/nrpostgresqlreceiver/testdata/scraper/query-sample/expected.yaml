@@ -4,6 +4,12 @@ resourceLogs:
         - key: service.instance.id
           value:
             stringValue: localhost:5432
+        - key: server.address
+          value:
+            stringValue: localhost
+        - key: server.port
+          value:
+            intValue: "5432"
     scopeLogs:
       - logRecords:
           - attributes:
@@ -31,15 +37,18 @@ resourceLogs:
               - key: postgresql.pid
                 value:
                   intValue: "1450"
-              - key: postgresql.backend_start
+              - key: postgresql.backend.connection.start
                 value:
                   stringValue: ""
-              - key: postgresql.session_duration
+              - key: postgresql.session.duration
                 value:
                   intValue: "0"
               - key: postgresql.application_name
                 value:
                   stringValue: receiver
+              - key: postgresql.backend.type
+                value:
+                  stringValue: client backend
               - key: network.peer.address
                 value:
                   stringValue: 11.4.5.14

@@ -12,9 +12,12 @@ import (
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/receiver/nrsqlserverreceiver/internal/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/config/configdbauth"
 )
 
 func TestValidate(t *testing.T) {
@@ -85,6 +88,29 @@ func TestValidate(t *testing.T) {
 			expectedSuccess: true,
 		},
 		{
+			desc: "valid config with db_auth provider",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				DBAuth:               configdbauth.ID(component.MustNewID("azure_auth")),
+				Username:             "sql-user",
+				Server:               "sql.example.database.windows.net",
+				Port:                 1433,
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "invalid config with db_auth and static password",
+			cfg: &Config{
+				ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
+				DBAuth:           configdbauth.ID(component.MustNewID("azure_auth")),
+				Password:         "secret",
+				Server:           "sql.example.database.windows.net",
+				Port:             1433,
+			},
+			expectedSuccess: false,
+		},
+		{
 			desc: "config with invalid MaxQuerySampleCount value",
 			cfg: &Config{
 				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
@@ -103,6 +129,98 @@ func TestValidate(t *testing.T) {
 				TopQueryCollection: TopQueryCollection{
 					MaxQuerySampleCount: 100,
 					TopQueryCount:       200000,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "valid config with databases and exclude_databases",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				Databases:            []string{"sales", "hr"},
+				ExcludeDatabases:     []string{"hr"},
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "config with an empty name in databases",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				Databases:            []string{"sales", ""},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with an empty name in exclude_databases",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				ExcludeDatabases:     []string{""},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with invalid MaxProcedureSampleCount value",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				TopProcedureCollection: TopProcedureCollection{
+					MaxProcedureSampleCount: 100000,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with TopProcedureCount above MaxProcedureSampleCount",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				TopProcedureCollection: TopProcedureCollection{
+					MaxProcedureSampleCount: 100,
+					TopProcedureCount:       200,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with zero TopProcedureCount while the event is enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    topProcedureEnabledLogsConfig(),
+				TopProcedureCollection: TopProcedureCollection{
+					MaxProcedureSampleCount: 1000,
+					TopProcedureCount:       0,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "valid top procedure config with the event enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    topProcedureEnabledLogsConfig(),
+				TopProcedureCollection: TopProcedureCollection{
+					MaxProcedureSampleCount: 1000,
+					TopProcedureCount:       250,
+					CollectionInterval:      time.Minute,
+				},
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "config with negative top procedure collection interval",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    topProcedureEnabledLogsConfig(),
+				TopProcedureCollection: TopProcedureCollection{
+					MaxProcedureSampleCount: 1000,
+					TopProcedureCount:       250,
+					CollectionInterval:      -1 * time.Second,
 				},
 			},
 			expectedSuccess: false,
@@ -174,7 +292,7 @@ func TestLoadConfig(t *testing.T) {
 				SqlserverComputerName: metadata.SqlserverComputerNameResourceAttributeConfig{
 					Enabled: true,
 				},
-				SqlserverHostName: metadata.SqlserverHostNameResourceAttributeConfig{
+				SqlserverTargetHost: metadata.SqlserverTargetHostResourceAttributeConfig{
 					Enabled: true,
 				},
 				ServerAddress: metadata.ServerAddressResourceAttributeConfig{
@@ -210,7 +328,7 @@ func TestLoadConfig(t *testing.T) {
 				SqlserverComputerName: metadata.SqlserverComputerNameResourceAttributeConfig{
 					Enabled: true,
 				},
-				SqlserverHostName: metadata.SqlserverHostNameResourceAttributeConfig{
+				SqlserverTargetHost: metadata.SqlserverTargetHostResourceAttributeConfig{
 					Enabled: true,
 				},
 				ServerAddress: metadata.ServerAddressResourceAttributeConfig{
@@ -227,13 +345,20 @@ func TestLoadConfig(t *testing.T) {
 		expected.TopQueryCollection.TopQueryCount = 200
 		expected.TopQueryCollection.MaxQuerySampleCount = 1000
 		expected.TopQueryCollection.CollectionInterval = 80 * time.Second
+		expected.TopQueryCollection.CollectFullQueryText = true
+		expected.TopQueryCollection.AllowedCommentKeys = []string{"nr_service_guid"}
 
 		expected.TopQueryCollection.Timeout = 30 * time.Second
 		expected.QuerySample = QuerySample{
-			MaxRowsPerQuery: 1450,
-			Timeout:         2 * time.Second,
+			MaxRowsPerQuery:      1450,
+			Timeout:              2 * time.Second,
+			CollectFullQueryText: true,
+			AllowedCommentKeys:   []string{"nr_service_guid", "traceparent"},
 		}
 		expected.QueryTimeout = 10 * time.Second
+		expected.TopProcedureCollection.Timeout = 45 * time.Second
+		expected.Databases = []string{"sales", "hr"}
+		expected.ExcludeDatabases = []string{"hr"}
 
 		sub, err := cm.Sub("nrsqlserver/named")
 		require.NoError(t, err)
@@ -251,6 +376,43 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("commentKeysAreScopedPerEvent", func(t *testing.T) {
+		// collect_full_query_text and allowed_comment_keys are configured
+		// independently for each event collection, so setting them on one
+		// collection must not leak into the other.
+		conf := confmap.NewFromStringMap(map[string]any{
+			"top_query_collection": map[string]any{
+				"collect_full_query_text": true,
+				"allowed_comment_keys":    []any{"nr_service_guid"},
+			},
+		})
+
+		cfg := NewFactory().CreateDefaultConfig().(*Config)
+		require.NoError(t, conf.Unmarshal(cfg))
+
+		assert.True(t, cfg.TopQueryCollection.CollectFullQueryText)
+		assert.Equal(t, []string{"nr_service_guid"}, cfg.TopQueryCollection.AllowedCommentKeys)
+
+		assert.False(t, cfg.QuerySample.CollectFullQueryText)
+		assert.Empty(t, cfg.QuerySample.AllowedCommentKeys)
+	})
+
+	t.Run("topLevelCommentKeysAreRejected", func(t *testing.T) {
+		// Both keys moved under the event collections; the former top-level
+		// spelling must fail loudly rather than be silently ignored.
+		conf := confmap.NewFromStringMap(map[string]any{
+			"collect_full_query_text": true,
+			"allowed_comment_keys":    []any{"nr_service_guid"},
+		})
+
+		cfg := NewFactory().CreateDefaultConfig().(*Config)
+		err := conf.Unmarshal(cfg)
+
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "collect_full_query_text")
+		assert.ErrorContains(t, err, "allowed_comment_keys")
+	})
+
 	t.Run("effectiveLookBackTime", func(t *testing.T) {
 		factory := NewFactory()
 		config := factory.CreateDefaultConfig().(*Config)
@@ -261,4 +423,10 @@ func TestLoadConfig(t *testing.T) {
 		config.TopQueryCollection.LookbackTime = 60 * time.Second
 		assert.Equal(t, 60*time.Second, config.EffectiveLookbackTime(), "'EffectiveLookbackTime' should return the user provided 'LookbackTime' if any.")
 	})
+}
+
+func topProcedureEnabledLogsConfig() metadata.LogsBuilderConfig {
+	cfg := metadata.DefaultLogsBuilderConfig()
+	cfg.Events.DbServerTopProcedure.Enabled = true
+	return cfg
 }
