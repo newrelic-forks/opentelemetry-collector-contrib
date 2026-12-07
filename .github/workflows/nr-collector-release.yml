@@ -54,14 +54,11 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          # Local modules may require a newer Go patch release than go.mod's floor.
+          GOTOOLCHAIN: auto
         run: |
-          set -uo pipefail
-          { pwd; ls -d _build; ls "$(go env GOPATH)/bin"; go version; "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"; } > "$RUNNER_TEMP/build.log" 2>&1
-          rc=$?
-          if [ $rc -ne 0 ]; then
-            echo "::error title=build-debug::$(tail -c 1500 "$RUNNER_TEMP/build.log" | tr '\n' '|')"
-            exit $rc
-          fi
+          set -euo pipefail
+          "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"
 
       - name: Verify receivers are registered
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
