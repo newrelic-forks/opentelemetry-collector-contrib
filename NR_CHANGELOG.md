@@ -5,6 +5,14 @@ including confirmation of which breaking changes from [CHANGELOG.md](./CHANGELOG
 
 <!-- next version -->
 
+## Unreleased
+
+### 🛑 Breaking changes 🛑
+
+- `receiver/nrpostgresql`: the feature gate `postgresqlreceiver.preciselagmetrics` is renamed to
+  `receiver.nrpostgresql.preciselagmetrics`, so the receiver can run in the same collector as upstream
+  `postgresqlreceiver`. Collectors that pass the old gate ID to `--feature-gates` must use the new one.
+
 ## v0.165.2
 
 Synced with upstream contrib v0.165.1, which also covers v0.165.0 and the changes merged to `main`
