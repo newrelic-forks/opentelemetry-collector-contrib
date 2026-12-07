@@ -53,6 +53,8 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          # Local modules may require a newer Go patch release than go.mod's floor.
+          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
           "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"
@@ -103,7 +105,7 @@ jobs:
           sha256sum nrdotcol_* > checksums.txt
           cat checksums.txt
 
-      - name: Publish pre-release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NUMBER: ${{ github.run_number }}
@@ -116,6 +118,6 @@ jobs:
           gh release create "$tag" dist/* \
             --repo "$REPO" \
             --target "$SHA" \
-            --prerelease \
+            --latest \
             --title "NR collector build ${tag}" \
             --notes "Built from commit ${SHA} on pre-release."
