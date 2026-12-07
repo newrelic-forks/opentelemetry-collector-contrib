@@ -1,0 +1,122 @@
+name: NR collector release build
+
+on:
+  push:
+    branches:
+      - pre-release
+      - test-local
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Render builder manifest
+        id: render
+        run: |
+          set -euo pipefail
+          mkdir -p _build
+          bash cmd/nrcollector/render-config.sh "$RUNNER_TEMP/nrcollector-builder.yaml" | tee "$RUNNER_TEMP/render.out"
+          echo "core_version=$(sed -n 's/^core_version=//p' "$RUNNER_TEMP/render.out")" >> "$GITHUB_OUTPUT"
+
+      - name: Install OCB
+        env:
+          CORE_VERSION: ${{ steps.render.outputs.core_version }}
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" \
+            "go.opentelemetry.io/collector/cmd/builder@${CORE_VERSION}"
+
+      - name: Build collector
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"
+
+      - name: Verify receivers are registered
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          set -euo pipefail
+          components=$(_build/nrcollector/nrdotcol components)
+          for r in otlp host_metrics nrmysql nroracledb nrpostgresql nrsqlserver mysql oracledb postgresql sql_server; do
+            echo "$components" | grep -qE "name: ${r}[[:space:]]*\$" || { echo "receiver ${r} not registered" >&2; exit 1; }
+          done
+
+      - name: Package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "$GOOS" = "windows" ]; then
+            (cd _build/nrcollector && zip -q "$GITHUB_WORKSPACE/dist/nrdotcol_${GOOS}_${GOARCH}.zip" nrdotcol.exe)
+          else
+            tar czf "dist/nrdotcol_${GOOS}_${GOARCH}.tar.gz" -C _build/nrcollector nrdotcol
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nrdotcol_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum nrdotcol_* > checksums.txt
+          cat checksums.txt
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="test-${RUN_NUMBER}.${RUN_ATTEMPT}-${SHA:0:7}"
+          gh release create "$tag" dist/* \
+            --repo "$REPO" \
+            --target "$SHA" \
+            --prerelease \
+            --title "NR collector build ${tag}" \
+            --notes "Built from commit ${SHA} on pre-release."

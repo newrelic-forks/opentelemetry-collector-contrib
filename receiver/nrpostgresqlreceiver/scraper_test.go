@@ -657,7 +657,7 @@ func TestScraperNoDatabaseMultipleWithoutPreciseLag(t *testing.T) {
 	runTest := func(separateSchemaAttr bool, file string) {
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlSeparateSchemaAttrFeatureGate, separateSchemaAttr)()
 		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlUseOTelSemconvFeatureGate, false)()
-		defer testutil.SetFeatureGateForTest(t, metadata.PostgresqlreceiverPreciselagmetricsFeatureGate, false)()
+		defer testutil.SetFeatureGateForTest(t, metadata.ReceiverNrpostgresqlPreciselagmetricsFeatureGate, false)()
 
 		cfg := createDefaultConfig().(*Config)
 
