@@ -55,8 +55,13 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          set -euo pipefail
-          "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"
+          set -uo pipefail
+          { pwd; ls -d _build; ls "$(go env GOPATH)/bin"; go version; "$(go env GOPATH)/bin/builder" --config "$RUNNER_TEMP/nrcollector-builder.yaml"; } > "$RUNNER_TEMP/build.log" 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "::error title=build-debug::$(tail -c 1500 "$RUNNER_TEMP/build.log" | tr '\n' '|')"
+            exit $rc
+          fi
 
       - name: Verify receivers are registered
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
