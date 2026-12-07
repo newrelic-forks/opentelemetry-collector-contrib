@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - pre-release
+      - test-local
 
 permissions: {}
 
@@ -112,7 +113,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="pre-release-${RUN_NUMBER}.${RUN_ATTEMPT}-${SHA:0:7}"
+          tag="test-${RUN_NUMBER}.${RUN_ATTEMPT}-${SHA:0:7}"
           gh release create "$tag" dist/* \
             --repo "$REPO" \
             --target "$SHA" \
