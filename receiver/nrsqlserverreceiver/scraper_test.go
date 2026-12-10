@@ -2270,6 +2270,37 @@ func TestNormalizedHashMatchesWithAndWithoutFullQueryText(t *testing.T) {
 			}
 		})
 	}
+
+	// Statements that carry an APM comment (nr_service_guid) or parameter declarations in the batch text: the
+	// statement text has neither, and neither may change the hash.
+	const statement = "SELECT price FROM oltp.PRODUCTS WHERE product_id = 17"
+	for name, before := range map[string]string{
+		"apm comment before the statement":                 "/* nr_service_guid=G-1 */ ",
+		"parameter declaration and apm comment":            "(@P0 int)/* nr_service_guid=G-1 */ ",
+		"earlier statement and comment in the batch":       "SELECT 1; /* note */ ",
+		"parameter declaration, no comment":                "(@P0 int)",
+		"non ASCII text and comment before the statement":  "caf\u00e9 \U0001F600; /* nr_service_guid=G-2 */ ",
+		"block comment with sql keywords before statement": "/* DELETE FROM x WHERE y = 1 */ ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := utf16Bytes(before)
+			base := map[string]string{"query_text": statement, "statement_text": statement}
+			withFull := map[string]string{
+				"full_query_text":        before + statement,
+				"statement_start_offset": strconv.Itoa(start),
+				"statement_end_offset":   strconv.Itoa(start + (utf16Bytes(statement) - 2)),
+				"full_query_text_head":   "",
+			}
+			maps.Copy(withFull, base)
+
+			off := hashes(t, false, base)
+			on := hashes(t, true, withFull)
+			for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+				require.NotEmpty(t, off[event], "%s hash with the flag off", event)
+				assert.Equal(t, on[event], off[event], "%s hash must not depend on collect_full_query_text", event)
+			}
+		})
+	}
 }
 
 // newTopProcedureScraper builds a logs scraper with only the top procedure

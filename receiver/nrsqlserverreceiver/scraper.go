@@ -3256,8 +3256,8 @@ func (s *sqlServerScraperHelper) recordDatabaseQueryTextAndPlan(ctx context.Cont
 				}
 			}
 		} else {
-			// Full text is not collected, so hash the statement text. When it is collected, a missing
-			// hash is kept so a failed or empty full text stays visible.
+			// Full text is not collected, so hash the statement text. When it is collected, an empty or
+			// unobfuscatable full text leaves the hash empty, so that failure stays visible.
 			dbQueryTextNormalizedHashVal = s.statementTextHash(row[queryText])
 		}
 
@@ -3675,8 +3675,8 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 				}
 			}
 		} else {
-			// Full text is not collected, so hash the statement text. When it is collected, a missing
-			// hash is kept so a failed or empty full text stays visible.
+			// Full text is not collected, so hash the statement text. When it is collected, an empty or
+			// unobfuscatable full text leaves the hash empty, so that failure stays visible.
 			dbQueryTextNormalizedHashVal = s.statementTextHash(row[statementText])
 		}
 
@@ -3776,9 +3776,11 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 }
 
 // statementTextHash returns the normalized hash of a raw statement, obfuscated the same way as the full
-// query text, so the hash is the same whether or not the full text is collected (and keeps aliases, which
-// the db.query.text obfuscation strips). It returns an empty string when the statement is empty or cannot
-// be obfuscated.
+// query text, so the hash matches the one built from the full text and keeps aliases, which the
+// db.query.text obfuscation strips. Comments and parameter declarations around the statement do not change
+// it. The one difference is a statement at offset 0 of a multi-statement batch: the full text then covers
+// the whole batch, while this covers only the statement. It returns an empty string when the statement is
+// empty or cannot be obfuscated.
 func (s *sqlServerScraperHelper) statementTextHash(rawStatement string) string {
 	if strings.TrimSpace(rawStatement) == "" {
 		return ""

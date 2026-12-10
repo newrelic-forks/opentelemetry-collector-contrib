@@ -110,7 +110,11 @@ Setting them at the top level of the receiver config is not supported.
   addition to the statement-level substring already captured in `db.query.text`. When enabled,
   `db.query.full_text` is populated on that collection's log records, and
   `db.query.text.normalized.hash` is computed from it. When `false`, `db.query.text.normalized.hash`
-  is still populated, computed from the statement text with the same obfuscation, so the hash is the same in both modes.
+  is still populated, computed from the statement text with the same obfuscation, so it matches the hash
+  computed from the full text. Comments and parameter declarations around the statement do not change it. The one
+  difference is a statement at offset 0 of a multi-statement batch, where the full-text hash covers the whole batch
+  and the statement-text hash covers only the statement. To correlate such batches with APM, which hashes the whole
+  SQL string, enable `collect_full_query_text`.
 - `allowed_comment_keys` (default = empty): Keys to extract from the SQL comments preceding the
   statement into `db.query.comment_tags.*`. Only keys listed here are extracted; all other comment
   content is discarded. Requires `collect_full_query_text` to be enabled on the same collection.
