@@ -2189,7 +2189,7 @@ func (c *mockClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
 		q.digest = text[1]
 		q.digestText = text[2]
 		q.countStar, _ = parseInt(text[3])
-		q.sumTimerWaitInPicoSeconds, _ = parseInt(text[4])
+		q.sumTimerWaitNs, _ = parseInt(text[4])
 		// 5-column fixtures (MySQL <8 / MariaDB fallback) omit querySampleText.
 		if len(text) > 5 {
 			q.querySampleText = text[5]
@@ -2271,7 +2271,7 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 					digestText:                "SELECT * FROM t",
 					querySampleText:           "SELECT * FROM t",
 					countStar:                 10,
-					sumTimerWaitInPicoSeconds: 200,
+					sumTimerWaitNs: 200,
 				},
 			},
 			explainPlan: `{"query_block":{"select_id":1}}`,
@@ -2315,7 +2315,7 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 					digestText:                "SELECT * FROM t",
 					querySampleText:           "SELECT * FROM t",
 					countStar:                 10,
-					sumTimerWaitInPicoSeconds: 200,
+					sumTimerWaitNs: 200,
 				},
 			},
 			explainPlan: ``,
@@ -2369,7 +2369,7 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 					digestText:                "SELECT * FROM t",
 					querySampleText:           "SELECT * FROM t",
 					countStar:                 10,
-					sumTimerWaitInPicoSeconds: 200,
+					sumTimerWaitNs: 200,
 				},
 			},
 			explainPlan: `{"query_block":{"select_id":1}}`,
@@ -2430,7 +2430,7 @@ func TestQueryPlanArrayWrapping(t *testing.T) {
 					digestText:                "SELECT * FROM t",
 					querySampleText:           "SELECT * FROM t",
 					countStar:                 10,
-					sumTimerWaitInPicoSeconds: 200,
+					sumTimerWaitNs: 200,
 				},
 			},
 			explainPlan: explainPlan,
@@ -2488,7 +2488,7 @@ func TestQueryPlanArrayWrapping(t *testing.T) {
 		// top_query_collection.collection_interval throttle (scraper.go:235),
 		// which would otherwise make it a same-second back-to-back no-op.
 		spy.topQueries[0].countStar = 20
-		spy.topQueries[0].sumTimerWaitInPicoSeconds = 400
+		spy.topQueries[0].sumTimerWaitNs = 400
 		scraper.lastExecutionTimestamp = time.Now().Add(-time.Hour)
 
 		second, err := scraper.scrapeTopQueryFunc(t.Context())
@@ -2595,7 +2595,7 @@ func TestQueryPlanEvents(t *testing.T) {
 				digestText:                digestText,
 				querySampleText:           digestText,
 				countStar:                 10,
-				sumTimerWaitInPicoSeconds: 200,
+				sumTimerWaitNs: 200,
 			})
 		}
 		return queries

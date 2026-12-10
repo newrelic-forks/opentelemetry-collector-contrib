@@ -993,6 +993,17 @@ func TestSplitClientHostPort(t *testing.T) {
 	}
 }
 
+// TestGetTopQueriesTemplateFloorDivision verifies that both top query SQL templates
+// use FLOOR(sum_timer_wait / 1000) to convert picoseconds to nanoseconds.
+// sum_timer_wait is BIGINT UNSIGNED and can exceed math.MaxInt64; FLOOR returns a
+// signed BIGINT so the result scans directly into int64 without overflow.
+func TestGetTopQueriesTemplateFloorDivision(t *testing.T) {
+	assert.Contains(t, topQueryTemplate, "FLOOR(`sum_timer_wait` / 1000)",
+		"topQuery.tmpl must use FLOOR(sum_timer_wait / 1000) to prevent uint64 overflow")
+	assert.Contains(t, topQueryNoSampleTextTemplate, "FLOOR(`sum_timer_wait` / 1000)",
+		"topQueryNoSampleText.tmpl must use FLOOR(sum_timer_wait / 1000) to prevent uint64 overflow")
+}
+
 // TestIndexIoWaitsQueryColumnOrder guards against the mismatch fixed for index io_waits metrics:
 // getIndexIoWaitsStats scans columns positionally into countDelete, countFetch, countInsert,
 // countUpdate (and the matching time fields), so indexIoWaitsQuery must list the COUNT_ and

@@ -55,7 +55,7 @@ resourceLogs:
                   intValue: "5"
               - key: mysql.events_statements_summary_by_digest.sum_timer_wait
                 value:
-                  doubleValue: 0.001021918999
+                  doubleValue: 1.021918999
               - key: db.query.comment_tags
                 value:
                   stringValue: ""
