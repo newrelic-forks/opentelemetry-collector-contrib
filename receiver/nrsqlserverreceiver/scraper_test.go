@@ -2073,6 +2073,205 @@ func TestFullQueryTextOfWindowedRows(t *testing.T) {
 	}
 }
 
+func TestNormalizedQueryTextHash(t *testing.T) {
+	_, want := sqlnormalizer.NormalizeSQLAndHash("SELECT a FROM t WHERE id = ?")
+	require.NotEmpty(t, want)
+
+	tests := map[string]struct {
+		in   string
+		want string
+	}{
+		"empty text":                 {in: "", want: ""},
+		"whitespace only normalizes": {in: "   ", want: ""},
+		"obfuscated statement":       {in: "SELECT a FROM t WHERE id = ?", want: want},
+		"whitespace ignored":         {in: "SELECT  a\nFROM t  WHERE id = ?", want: want},
+		"placeholders do not matter": {in: "SELECT a FROM t WHERE id = ? ?", want: want},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := normalizedQueryTextHash(tc.in)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestNormalizedHashWithoutFullQueryText checks that db.query.text.normalized.hash is populated for both event
+// collections whether or not collect_full_query_text is enabled, and that both modes agree for the same statement.
+func TestNormalizedHashWithoutFullQueryText(t *testing.T) {
+	const (
+		statement = "SELECT a FROM t WHERE id = 5"
+		hashAttr  = "db.query.text.normalized.hash"
+		textAttr  = "db.query.full_text"
+	)
+	_, wantHash := sqlnormalizer.NormalizeSQLAndHash("SELECT a FROM t WHERE id = ?")
+	fullStart := utf16Bytes("x; ")
+	batch := "x; " + statement
+	fullRow := map[string]string{
+		"full_query_text":        batch,
+		"statement_start_offset": strconv.Itoa(fullStart),
+		"statement_end_offset":   strconv.Itoa(fullStart + (len(statement)-1)*2),
+		"full_query_text_head":   "",
+	}
+	withStatement := func(extra map[string]string) map[string]string {
+		row := map[string]string{"query_text": statement, "statement_text": statement}
+		maps.Copy(row, extra)
+		return row
+	}
+
+	tests := map[string]struct {
+		collectFull bool
+		row         map[string]string
+		wantHash    string
+		wantFull    bool
+	}{
+		"disabled uses the statement text":             {row: withStatement(nil), wantHash: wantHash},
+		"disabled ignores any full text returned":      {row: withStatement(fullRow), wantHash: wantHash},
+		"enabled uses the full text":                   {collectFull: true, row: withStatement(fullRow), wantHash: wantHash, wantFull: true},
+		"enabled with empty full text has no hash":     {collectFull: true, row: withStatement(map[string]string{"full_query_text": ""}), wantHash: ""},
+		"enabled with unparsable offsets still hashes": {collectFull: true, row: withStatement(map[string]string{"full_query_text": statement, "statement_start_offset": "bad", "statement_end_offset": "bad"}), wantHash: wantHash, wantFull: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Username = "sa"
+			cfg.Password = "password"
+			cfg.Port = 1433
+			cfg.Server = "0.0.0.0"
+			enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+			require.NoError(t, cfg.Validate())
+			configureAllScraperMetricsAndEvents(cfg, false)
+			cfg.Events.DbServerTopQuery.Enabled = true
+			cfg.Events.DbServerQuerySample.Enabled = true
+			cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+			cfg.TopQueryCollection.CollectFullQueryText = tc.collectFull
+			cfg.QuerySample.CollectFullQueryText = tc.collectFull
+
+			scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+			require.NotEmpty(t, scrapers)
+
+			got := map[string]map[string]string{}
+			for _, scraper := range scrapers {
+				scraper.client = fullTextRowsClient{
+					mockClient: mockClient{
+						instanceName:        scraper.config.InstanceName,
+						SQL:                 scraper.sqlQuery,
+						maxQuerySampleCount: 1000,
+						lookbackTime:        20,
+						topQueryCount:       200,
+						maxRowsPerQuery:     100,
+					},
+					override: tc.row,
+				}
+				seedTopQueryCacheForTests(scraper)
+				logs, err := scraper.ScrapeLogs(t.Context())
+				require.NoError(t, err)
+				for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+					for _, attr := range []string{hashAttr, textAttr} {
+						if val, ok := findLogAttr(logs, event, attr); ok {
+							if got[event] == nil {
+								got[event] = map[string]string{}
+							}
+							got[event][attr] = val
+						}
+					}
+				}
+			}
+
+			for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+				require.Contains(t, got, event, "no %s record was produced", event)
+				assert.Equal(t, tc.wantHash, got[event][hashAttr], "%s %s", event, hashAttr)
+				if tc.wantFull {
+					assert.NotEmpty(t, got[event][textAttr], "%s %s", event, textAttr)
+				} else {
+					assert.Empty(t, got[event][textAttr], "%s %s", event, textAttr)
+				}
+			}
+		})
+	}
+}
+
+// TestNormalizedHashMatchesWithAndWithoutFullQueryText checks that a statement gets the same hash whether the
+// hash is built from the full text (collect_full_query_text on) or from the statement text (off), including
+// statements with aliases, which the db.query.text obfuscation strips.
+func TestNormalizedHashMatchesWithAndWithoutFullQueryText(t *testing.T) {
+	const hashAttr = "db.query.text.normalized.hash"
+
+	statements := map[string]string{
+		"alias":                 "SELECT SUM(quantity_available - quantity_reserved) AS available FROM oltp.INVENTORY WHERE product_id = @P0",
+		"alias on a table":      "SELECT o.order_id FROM oltp.ORDERS AS o WHERE o.customer_id = 5",
+		"no alias":              "SELECT price FROM oltp.PRODUCTS WHERE product_id = 17",
+		"literals":              "UPDATE oltp.ORDERS SET status = 'SHIPPED' WHERE order_id = 42",
+		"in list":               "DELETE FROM oltp.ORDERS WHERE status IN ('A', 'B')",
+		"multiline and spacing": "SELECT  a,\n\tb\nFROM   t\nWHERE id = 1",
+	}
+
+	hashes := func(t *testing.T, collectFull bool, row map[string]string) map[string]string {
+		t.Helper()
+		cfg := createDefaultConfig().(*Config)
+		cfg.Username = "sa"
+		cfg.Password = "password"
+		cfg.Port = 1433
+		cfg.Server = "0.0.0.0"
+		enableSQLServerResourceAttributesForTests(&cfg.LogsBuilderConfig.ResourceAttributes)
+		require.NoError(t, cfg.Validate())
+		configureAllScraperMetricsAndEvents(cfg, false)
+		cfg.Events.DbServerTopQuery.Enabled = true
+		cfg.Events.DbServerQuerySample.Enabled = true
+		cfg.TopQueryCollection.CollectionInterval = cfg.CollectionInterval
+		cfg.TopQueryCollection.CollectFullQueryText = collectFull
+		cfg.QuerySample.CollectFullQueryText = collectFull
+
+		scrapers, _ := setupSQLServerLogsScrapers(receivertest.NewNopSettings(metadata.Type), cfg)
+		require.NotEmpty(t, scrapers)
+
+		got := map[string]string{}
+		for _, scraper := range scrapers {
+			scraper.client = fullTextRowsClient{
+				mockClient: mockClient{
+					instanceName:        scraper.config.InstanceName,
+					SQL:                 scraper.sqlQuery,
+					maxQuerySampleCount: 1000,
+					lookbackTime:        20,
+					topQueryCount:       200,
+					maxRowsPerQuery:     100,
+				},
+				override: row,
+			}
+			seedTopQueryCacheForTests(scraper)
+			logs, err := scraper.ScrapeLogs(t.Context())
+			require.NoError(t, err)
+			for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+				if val, ok := findLogAttr(logs, event, hashAttr); ok {
+					got[event] = val
+				}
+			}
+		}
+		return got
+	}
+
+	for name, statement := range statements {
+		t.Run(name, func(t *testing.T) {
+			end := strconv.Itoa((utf16Bytes(statement) - 2))
+			base := map[string]string{"query_text": statement, "statement_text": statement}
+			withFull := map[string]string{
+				"full_query_text":        statement,
+				"statement_start_offset": "0",
+				"statement_end_offset":   end,
+				"full_query_text_head":   "",
+			}
+			maps.Copy(withFull, base)
+
+			off := hashes(t, false, base)
+			on := hashes(t, true, withFull)
+			for _, event := range []string{"db.server.top_query", "db.server.query_sample"} {
+				require.NotEmpty(t, off[event], "%s hash with the flag off", event)
+				assert.Equal(t, on[event], off[event], "%s hash must not depend on collect_full_query_text", event)
+			}
+		})
+	}
+}
+
 // newTopProcedureScraper builds a logs scraper with only the top procedure
 // event enabled, so scrapers[0] is always the top procedure scraper.
 func newTopProcedureScraper(t *testing.T) *sqlServerScraperHelper {

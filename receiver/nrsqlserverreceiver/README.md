@@ -108,8 +108,9 @@ Setting them at the top level of the receiver config is not supported.
 
 - `collect_full_query_text` (default = `false`): Collect the full SQL batch text (`st.text`) in
   addition to the statement-level substring already captured in `db.query.text`. When enabled,
-  `db.query.full_text` and `db.query.text.normalized.hash` are populated on that collection's log
-  records.
+  `db.query.full_text` is populated on that collection's log records, and
+  `db.query.text.normalized.hash` is computed from it. When `false`, `db.query.text.normalized.hash`
+  is still populated, computed from the statement text with the same obfuscation, so the hash is the same in both modes.
 - `allowed_comment_keys` (default = empty): Keys to extract from the SQL comments preceding the
   statement into `db.query.comment_tags.*`. Only keys listed here are extracted; all other comment
   content is discarded. Requires `collect_full_query_text` to be enabled on the same collection.
