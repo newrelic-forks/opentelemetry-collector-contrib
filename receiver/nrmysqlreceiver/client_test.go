@@ -1025,11 +1025,12 @@ func (*topQueryOverflowConn) Begin() (driver.Tx, error) { return nil, io.ErrUnex
 
 type topQueryOverflowStmt struct{ rows [][]driver.Value }
 
-func (*topQueryOverflowStmt) Close() error                                 { return nil }
-func (*topQueryOverflowStmt) NumInput() int                                { return -1 }
+func (*topQueryOverflowStmt) Close() error  { return nil }
+func (*topQueryOverflowStmt) NumInput() int { return -1 }
 func (*topQueryOverflowStmt) Exec(_ []driver.Value) (driver.Result, error) {
 	return nil, io.ErrUnexpectedEOF
 }
+
 func (s *topQueryOverflowStmt) Query(_ []driver.Value) (driver.Rows, error) {
 	return &topQueryOverflowRows{data: s.rows}, nil
 }
