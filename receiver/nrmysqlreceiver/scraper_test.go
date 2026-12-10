@@ -2266,12 +2266,12 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 			},
 			topQueries: []topQuery{
 				{
-					schemaName:                schema,
-					digest:                    digest,
-					digestText:                "SELECT * FROM t",
-					querySampleText:           "SELECT * FROM t",
-					countStar:                 10,
-					sumTimerWaitNs: 200,
+					schemaName:      schema,
+					digest:          digest,
+					digestText:      "SELECT * FROM t",
+					querySampleText: "SELECT * FROM t",
+					countStar:       10,
+					sumTimerWaitNs:  200,
 				},
 			},
 			explainPlan: `{"query_block":{"select_id":1}}`,
@@ -2310,12 +2310,12 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 			},
 			topQueries: []topQuery{
 				{
-					schemaName:                schema,
-					digest:                    digest,
-					digestText:                "SELECT * FROM t",
-					querySampleText:           "SELECT * FROM t",
-					countStar:                 10,
-					sumTimerWaitNs: 200,
+					schemaName:      schema,
+					digest:          digest,
+					digestText:      "SELECT * FROM t",
+					querySampleText: "SELECT * FROM t",
+					countStar:       10,
+					sumTimerWaitNs:  200,
 				},
 			},
 			explainPlan: ``,
@@ -2364,12 +2364,12 @@ func TestQueryPlanCacheReuse(t *testing.T) {
 			},
 			topQueries: []topQuery{
 				{
-					schemaName:                schema,
-					digest:                    digest,
-					digestText:                "SELECT * FROM t",
-					querySampleText:           "SELECT * FROM t",
-					countStar:                 10,
-					sumTimerWaitNs: 200,
+					schemaName:      schema,
+					digest:          digest,
+					digestText:      "SELECT * FROM t",
+					querySampleText: "SELECT * FROM t",
+					countStar:       10,
+					sumTimerWaitNs:  200,
 				},
 			},
 			explainPlan: `{"query_block":{"select_id":1}}`,
@@ -2425,12 +2425,12 @@ func TestQueryPlanArrayWrapping(t *testing.T) {
 		return &queryPlanSpyClient{
 			topQueries: []topQuery{
 				{
-					schemaName:                schema,
-					digest:                    digest,
-					digestText:                "SELECT * FROM t",
-					querySampleText:           "SELECT * FROM t",
-					countStar:                 10,
-					sumTimerWaitNs: 200,
+					schemaName:      schema,
+					digest:          digest,
+					digestText:      "SELECT * FROM t",
+					querySampleText: "SELECT * FROM t",
+					countStar:       10,
+					sumTimerWaitNs:  200,
 				},
 			},
 			explainPlan: explainPlan,
@@ -2590,12 +2590,12 @@ func TestQueryPlanEvents(t *testing.T) {
 		queries := make([]topQuery, 0, len(schemas))
 		for _, s := range schemas {
 			queries = append(queries, topQuery{
-				schemaName:                s,
-				digest:                    digest,
-				digestText:                digestText,
-				querySampleText:           digestText,
-				countStar:                 10,
-				sumTimerWaitNs: 200,
+				schemaName:      s,
+				digest:          digest,
+				digestText:      digestText,
+				querySampleText: digestText,
+				countStar:       10,
+				sumTimerWaitNs:  200,
 			})
 		}
 		return queries
