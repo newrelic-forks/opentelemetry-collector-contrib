@@ -113,8 +113,8 @@ Setting them at the top level of the receiver config is not supported.
   is still populated, computed from the statement text with the same obfuscation, so it matches the hash
   computed from the full text. Comments and parameter declarations around the statement do not change it. The one
   difference is a statement at offset 0 of a multi-statement batch, where the full-text hash covers the whole batch
-  and the statement-text hash covers only the statement. To correlate such batches with APM, which hashes the whole
-  SQL string, enable `collect_full_query_text`.
+  and the statement-text hash covers only the statement. To match APM, which hashes the whole SQL string, on the
+  first statement of such a batch, enable `collect_full_query_text`.
 - `allowed_comment_keys` (default = empty): Keys to extract from the SQL comments preceding the
   statement into `db.query.comment_tags.*`. Only keys listed here are extracted; all other comment
   content is discarded. Requires `collect_full_query_text` to be enabled on the same collection.
