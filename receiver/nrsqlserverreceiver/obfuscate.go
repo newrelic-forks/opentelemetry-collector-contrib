@@ -103,7 +103,8 @@ func extractLastBlockComment(s string) string {
 // extractCleanText uses statement_start_offset and statement_end_offset to
 // split the full SQL text into a preamble (parameter declarations + comments)
 // and the actual statement, then reconstructs the text as: comment + statement.
-// This produces a string that matches what APM agents hash against.
+// This is the text for db.query.full_text. It is not used for db.query.text.normalized.hash, which is
+// computed from the statement text only.
 // Both offsets are SQL Server UTF-16LE byte offsets. statement_end_offset should
 // already be resolved (i.e. -1 replaced with DATALENGTH) by the SQL query.
 func extractCleanText(fullText string, statementStartOffset, statementEndOffset int) string {
