@@ -9,11 +9,12 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
-	"unicode/utf16"
 
 	"github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrcommon/sqlcomments"
+	"github.com/newrelic-forks/opentelemetry-collector-contrib/internal/nrcommon/sqlnormalizer"
 	"github.com/stretchr/testify/require"
 )
 
@@ -226,8 +227,8 @@ func TestFullQueryTextArgs(t *testing.T) {
 			}
 			require.Equal(t, map[string]any{
 				"collectFullText": tt.wantCollectFlag,
-				"windowChars":     int64(fullQueryTextWindowChars),
 				"headChars":       int64(fullQueryTextHeadChars),
+				"prefixChars":     int64(fullQueryTextPrefixChars),
 			}, got)
 		})
 	}
@@ -241,280 +242,198 @@ func TestQueryTemplatesBoundFullQueryText(t *testing.T) {
 		"query sample": getSQLServerQuerySamplesQuery(),
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, param := range []string{"@collectFullText", "@windowChars", "@headChars"} {
+			for _, param := range []string{"@collectFullText", "@headChars", "@prefixChars"} {
 				require.Contains(t, query, param)
 			}
 		})
 	}
 }
 
-// TestQueryTemplatesWindowArithmetic pins the offset arithmetic that windowFullQueryText mirrors. A change to
-// the window or the offset shift in either template fails here until the mirror and its tests are updated.
-func TestQueryTemplatesWindowArithmetic(t *testing.T) {
+// TestQueryTemplatesStatementTextArithmetic pins the text and offsets the templates return for a statement
+// after offset 0: its own text, the head of the batch, and offsets relative to the returned text.
+func TestQueryTemplatesStatementTextArithmetic(t *testing.T) {
 	for name, tc := range map[string]struct {
 		query string
 		parts []string
 	}{
 		"top query": {getSQLServerQueryTextAndPlanQuery(), []string{
 			"WHEN stats.statement_start_offset > 0",
-			"CAST(stats.statement_start_offset AS BIGINT) / 2 > @windowChars",
-			"CAST(stats.statement_start_offset AS BIGINT) / 2 - @windowChars ELSE 0 END",
-			"SUBSTRING(st.text, w.win_start + 1,",
-			"- w.win_start * 2) / 2) + 1)",
-			"SUBSTRING(st.text, 1, @headChars)",
-			"stats.statement_start_offset - CASE WHEN w.win_start > 0 THEN w.win_start * 2 ELSE 0 END",
+			"THEN SUBSTRING(st.text, (stats.statement_start_offset / 2) + 1,",
+			"ELSE st.text",
+			"ISNULL(SUBSTRING(st.text, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'')",
+			"LEFT(st.text, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', st.text) ELSE 0 END AS d) AS dl",
+			"ISNULL(SUBSTRING(st.text, (stats.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix",
+			"0 AS statement_start_offset",
+			"- stats.statement_start_offset AS statement_end_offset",
 		}},
 		"query sample": {getSQLServerQuerySamplesQuery(), []string{
-			"WHEN o.TEXT IS NOT NULL AND r.statement_start_offset > 0",
-			"CAST(r.statement_start_offset AS BIGINT) / 2 > @windowChars",
-			"CAST(r.statement_start_offset AS BIGINT) / 2 - @windowChars ELSE 0 END",
-			"SUBSTRING(o.TEXT, w.win_start + 1,",
-			"- w.win_start * 2) / 2) + 1)",
-			"SUBSTRING(o.TEXT, 1, @headChars)",
-			"r.statement_start_offset - CASE WHEN w.win_start > 0 THEN w.win_start * 2 ELSE 0 END",
+			"CASE WHEN o.TEXT IS NOT NULL AND r.statement_start_offset > 0 THEN 1 ELSE 0 END AS cut",
+			"THEN SUBSTRING(o.TEXT, (r.statement_start_offset / 2) + 1,",
+			"ELSE COALESCE(o.TEXT, ib.event_info, '')",
+			"ISNULL(SUBSTRING(o.TEXT, CASE WHEN dl.d > @headChars THEN dl.d + 1 ELSE 1 END, @headChars), N'')",
+			"LEFT(o.TEXT, 2) = N'(@' THEN PATINDEX(N'%)[^,)]%', o.TEXT) ELSE 0 END AS d) AS dl",
+			"ISNULL(SUBSTRING(o.TEXT, (r.statement_start_offset / 2) - @prefixChars + 1, @prefixChars), N'') ELSE N'' END AS full_query_text_prefix",
+			"CASE WHEN w.cut = 1 OR o.TEXT IS NULL THEN 0 ELSE r.statement_start_offset END AS statement_start_offset",
+			"CASE WHEN o.TEXT IS NULL THEN 0 ELSE CASE r.statement_end_offset",
+			"- CASE WHEN w.cut = 1 THEN r.statement_start_offset ELSE 0 END END AS statement_end_offset",
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, part := range tc.parts {
 				require.Contains(t, tc.query, part)
 			}
+			require.NotContains(t, tc.query, "@windowChars")
 		})
 	}
 }
 
-// windowFullQueryText mirrors the window the SQL templates return for a statement after offset 0.
-func windowFullQueryText(text string, startOffset, endOffset int) (window string, newStart, newEnd int) {
-	if startOffset <= 0 {
-		return text, startOffset, endOffset
-	}
-	winStart := 0
-	if startOffset/2 > fullQueryTextWindowChars {
-		winStart = startOffset/2 - fullQueryTextWindowChars
-	}
-	return text[winStart:min(endOffset/2+1, len(text))], startOffset - winStart*2, endOffset - winStart*2
+// statementOnlyText mirrors the text and offsets the templates return for a statement after offset 0.
+func statementOnlyText(text string, startOffset, endOffset int) (statement string, newStart, newEnd int) {
+	return text[startOffset/2 : endOffset/2+1], 0, endOffset - startOffset
 }
 
-// windowFullQueryTextUTF16 is windowFullQueryText for text that is not ASCII: SQL Server counts characters and
-// offsets in UTF-16 code units, and a character outside the basic plane takes two.
-func windowFullQueryTextUTF16(text string, startOffset, endOffset int) (window string, newStart, newEnd int) {
-	units := utf16.Encode([]rune(text))
-	winStart := 0
-	if startOffset/2 > fullQueryTextWindowChars {
-		winStart = startOffset/2 - fullQueryTextWindowChars
-	}
-	return string(utf16.Decode(units[winStart:min(endOffset/2+1, len(units))])), startOffset - winStart*2, endOffset - winStart*2
+// precedingText mirrors the characters the templates return right before a statement after offset 0.
+func precedingText(text string, startOffset int) string {
+	statementStart := startOffset / 2
+	return text[max(0, statementStart-fullQueryTextPrefixChars):statementStart]
 }
 
-// utf16Bytes is how many bytes SQL Server uses for text, which is what statement offsets count.
-func utf16Bytes(text string) int {
-	return len(utf16.Encode([]rune(text))) * 2
-}
-
-func TestWindowedFullQueryTextKeepsCleanText(t *testing.T) {
+func TestStatementOnlyTextKeepsHashAndTags(t *testing.T) {
 	const statement = "SELECT a, b FROM orders WHERE id = 42"
-	build := func(filler string) (text string, start, end int) {
-		preamble := "/* nr_service_guid=GUID-1 */ " + filler
-		trailing := "; " + strings.Repeat("y", 4096)
-		text = preamble + statement + trailing
-		start = len(preamble) * 2
-		end = start + (len(statement)-1)*2
-		return text, start, end
-	}
-	t.Run("comment directly before the statement", func(t *testing.T) {
-		text, start, end := build(strings.Repeat("x", 3*fullQueryTextWindowChars))
-		// The comment sits at the very start; place a second one right before the statement.
-		text = strings.Replace(text, statement, "/* nr_service_guid=GUID-2 */ "+statement, 1)
-		start += len("/* nr_service_guid=GUID-2 */ ") * 2
-		end += len("/* nr_service_guid=GUID-2 */ ") * 2
-		window, ws, we := windowFullQueryText(text, start, end)
-		require.Less(t, len(window), len(text))
-		require.Equal(t, extractCleanText(text, start, end), extractCleanText(window, ws, we))
-		require.Contains(t, extractCleanText(window, ws, we), "GUID-2")
-	})
-	t.Run("batch within the window is unchanged", func(t *testing.T) {
-		text, start, end := build(strings.Repeat("x", 100))
-		window, ws, we := windowFullQueryText(text, start, end)
-		require.Equal(t, extractCleanText(text, start, end), extractCleanText(window, ws, we))
-	})
-	t.Run("statement at offset 0 keeps the whole text", func(t *testing.T) {
-		text := statement + "; " + strings.Repeat("y", 3*fullQueryTextWindowChars)
-		window, ws, we := windowFullQueryText(text, 0, (len(statement)-1)*2)
-		require.Equal(t, text, window)
-		require.Equal(t, extractCleanText(text, 0, (len(statement)-1)*2), extractCleanText(window, ws, we))
-	})
-	t.Run("last comment beyond the window is not carried", func(t *testing.T) {
-		text, start, end := build(strings.Repeat("x", 3*fullQueryTextWindowChars))
-		window, ws, we := windowFullQueryText(text, start, end)
-		require.Contains(t, extractCleanText(text, start, end), "GUID-1")
-		require.NotContains(t, extractCleanText(window, ws, we), "GUID-1")
-	})
-}
-
-func TestCommentSourceTextKeepsTagsForWindowedBatch(t *testing.T) {
-	keys := []string{"nr_service_guid"}
-	const statement = "SELECT total FROM orders WHERE id = 7"
-	// A batch with the APM comment at its very start, a long first statement, then the statement of interest.
-	preamble := "/* nr_service_guid=GUID-9 */ SELECT 1; " + strings.Repeat("x", 3*fullQueryTextWindowChars) + " /* other */ "
+	preamble := "/* nr_service_guid=GUID-1 */ SELECT 1; " + strings.Repeat("x", 100000) + " /* other */ "
 	text := preamble + statement + "; " + strings.Repeat("y", 4096)
 	start := len(preamble) * 2
 	end := start + (len(statement)-1)*2
+	obf := newObfuscator()
 
-	whole := sqlcomments.ExtractAndFilterComments(commentSourceText(text, "", start), keys)
-	require.Equal(t, "nr_service_guid=GUID-9", whole)
+	whole, err := obf.obfuscateFullSQLString(text, start, end)
+	require.NoError(t, err)
+	only, ws, we := statementOnlyText(text, start, end)
+	require.Equal(t, statement, only)
+	got, err := obf.obfuscateFullSQLString(only, ws, we)
+	require.NoError(t, err)
 
-	window, ws, _ := windowFullQueryText(text, start, end)
-	require.Positive(t, ws)
-	head := text[:fullQueryTextHeadChars]
-
-	t.Run("without the head the tag is lost", func(t *testing.T) {
-		require.Empty(t, sqlcomments.ExtractAndFilterComments(commentSourceText(window, "", ws), keys))
+	t.Run("the full text is the whole-batch text once the placeholder is restored", func(t *testing.T) {
+		require.Equal(t, whole, withBlockCommentPlaceholder(got, precedingText(text, start)))
 	})
-	t.Run("with the head the tag is kept", func(t *testing.T) {
-		require.Equal(t, whole, sqlcomments.ExtractAndFilterComments(commentSourceText(window, head, ws), keys))
+	t.Run("the hash is the same without the preceding comment", func(t *testing.T) {
+		require.Contains(t, whole, "?")
+		_, wholeHash := sqlnormalizer.NormalizeSQLAndHash(whole)
+		_, gotHash := sqlnormalizer.NormalizeSQLAndHash(got)
+		require.Equal(t, wholeHash, gotHash)
 	})
-	t.Run("a batch that is not windowed", func(t *testing.T) {
-		require.Equal(t, whole, sqlcomments.ExtractAndFilterComments(commentSourceText(text, "", start), keys))
+	t.Run("the tags come from the head", func(t *testing.T) {
+		keys := []string{"nr_service_guid"}
+		head := text[:fullQueryTextHeadChars]
+		require.Equal(t, "nr_service_guid=GUID-1", sqlcomments.ExtractAndFilterComments(commentSourceText(only, head, ws), keys))
+		require.Empty(t, sqlcomments.ExtractAndFilterComments(commentSourceText(only, "", ws), keys))
+	})
+	t.Run("a leading comment longer than the head is not read", func(t *testing.T) {
+		long := "/* nr_service_guid=GUID-2,filler=" + strings.Repeat("z", 2*fullQueryTextHeadChars) + " */ SELECT 1; "
+		longText := long + statement
+		head := longText[:fullQueryTextHeadChars]
+		require.Empty(t, sqlcomments.ExtractAndFilterComments(commentSourceText(statement, head, 0), []string{"nr_service_guid"}))
+		require.Equal(t, "nr_service_guid=GUID-2", sqlcomments.ExtractAndFilterComments(commentSourceText(longText, "", len(long)*2), []string{"nr_service_guid"}))
+	})
+	t.Run("a statement at offset 0 keeps the whole text", func(t *testing.T) {
+		batch := statement + "; " + strings.Repeat("y", 4096)
+		kept, err := obf.obfuscateFullSQLString(batch, 0, (len(statement)-1)*2)
+		require.NoError(t, err)
+		require.Contains(t, kept, "yyyy")
 	})
 }
 
-// TestQueryTemplatesStatementOffsetsPlanAndFallback pins the parts of the two templates that the arithmetic
-// test does not reach: an end offset of -1, the plan of the statement, the plan attribute rule of the
-// grouping step, and the text returned when there is no batch text to window.
-func TestQueryTemplatesStatementOffsetsPlanAndFallback(t *testing.T) {
+func TestWithBlockCommentPlaceholder(t *testing.T) {
 	for name, tc := range map[string]struct {
-		query    string
-		parts    []string
-		notParts []string
+		prefix string
+		want   string
 	}{
-		"top query": {
-			query: getSQLServerQueryTextAndPlanQuery(),
-			parts: []string{
-				// an end offset of -1 is the end of the batch, in the window length and in the returned offset
-				"WHEN -1 THEN DATALENGTH(st.text) ELSE stats.statement_end_offset END - w.win_start * 2) / 2) + 1)",
-				"stats.statement_end_offset END) - CASE WHEN w.win_start > 0 THEN w.win_start * 2 ELSE 0 END AS statement_end_offset",
-				// the plan of the statement
-				"OUTER APPLY sys.dm_exec_text_query_plan(qs.query_plan_handle, stats.statement_start_offset, stats.statement_end_offset)",
-				// the object id is only the object id for plans of objects
-				"CASE WHEN cp.objtype IS NULL OR cp.objtype IN ('Adhoc', 'Prepared') THEN NULL ELSE pa.objectid END",
-				"WHERE a.attribute IN ('objectid', 'dbid')",
-				"DB_NAME(st1.dbid)",
-				"WHERE st.text IS NOT NULL",
-				// nothing is returned unless the text is collected
-				"WHEN @collectFullText = 0 THEN N''",
-				"CASE WHEN @collectFullText = 1 AND w.win_start > 0 THEN SUBSTRING(st.text, 1, @headChars) ELSE N'' END",
-			},
-			notParts: []string{"dm_exec_query_plan("},
-		},
-		"query sample": {
-			query: getSQLServerQuerySamplesQuery(),
-			parts: []string{
-				"WHEN @collectFullText = 0 THEN N''",
-				"CASE WHEN @collectFullText = 1 AND w.win_start > 0 THEN SUBSTRING(o.TEXT, 1, @headChars) ELSE N'' END",
-				// without batch text the input buffer is returned whole, with the offsets as they are
-				"ELSE CAST(-1 AS BIGINT)",
-				"WHEN w.win_start < 0 THEN COALESCE(o.TEXT, ib.event_info, '')",
-				"WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END - w.win_start * 2) / 2) + 1)",
-				"ISNULL(CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END, 0) - CASE WHEN w.win_start > 0 THEN w.win_start * 2 ELSE 0 END",
-			},
-		},
+		"no text before the statement":          {"", "S"},
+		"a statement before it":                 {"SELECT 1; ", "S"},
+		"a comment directly before":             {"/* tag */", "? S"},
+		"a comment and a space":                 {"/* tag */ ", "? S"},
+		"a comment and newlines and tabs":       {"/* tag */\r\n\t\n ", "? S"},
+		"the end of a comment, prefix is short": {strings.Repeat("p", 200) + " */ ", "S"},
+		"a prefix cut inside a long comment":    {strings.Repeat("p", fullQueryTextPrefixChars-3) + " */", "? S"},
+		"a line comment containing a close":     {"SELECT 1; -- see */\n", "S"},
+		"a comment and a semicolon":             {"/* tag */; ", "? S"},
+		"a comment followed by text":            {"/* tag */ SELECT 1; ", "? S"},
+		"a comment that is not closed":          {"/* tag ", "S"},
+		"a closed comment and an open one":      {"/* a */ /* b ", "S"},
+		"two comments":                          {"/* a */ /* b */ ", "? S"},
+		"a line comment":                        {"-- note\n", "S"},
+		"a star and a slash apart":              {"* /", "S"},
+		"a multiplication before the statement": {"SELECT 2 * 3; ", "S"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, part := range tc.parts {
-				require.Contains(t, tc.query, part)
-			}
-			for _, part := range tc.notParts {
-				require.NotContains(t, tc.query, part)
-			}
+			require.Equal(t, tc.want, withBlockCommentPlaceholder("S", tc.prefix))
 		})
 	}
 }
 
-func TestWindowedFullQueryTextBoundaries(t *testing.T) {
-	const statement = "SELECT a FROM orders WHERE id = 42"
-	trailing := "; " + strings.Repeat("y", 64)
-	build := func(preambleChars int) (text string, start, end int) {
-		preamble := "/* c */" + strings.Repeat("x", preambleChars-len("/* c */"))
-		text = preamble + statement + trailing
-		return text, len(preamble) * 2, len(preamble)*2 + (len(statement)-1)*2
-	}
-	for name, tc := range map[string]struct {
-		preambleChars int
-		wantWinStart  int
-	}{
-		"the statement starts inside the window":      {fullQueryTextWindowChars - 1, 0},
-		"the statement starts at the window size":     {fullQueryTextWindowChars, 0},
-		"the statement starts one past the window":    {fullQueryTextWindowChars + 1, 1},
-		"the statement starts two past the window":    {fullQueryTextWindowChars + 2, 2},
-		"the statement starts far past the window":    {10 * fullQueryTextWindowChars, 9 * fullQueryTextWindowChars},
-		"the statement starts right after one letter": {len("/* c */") + 1, 0},
-	} {
-		t.Run(name, func(t *testing.T) {
-			text, start, end := build(tc.preambleChars)
-			window, ws, we := windowFullQueryText(text, start, end)
-			require.Len(t, window, tc.preambleChars-tc.wantWinStart+len(statement))
-			require.Equal(t, start-tc.wantWinStart*2, ws)
-			require.Equal(t, end-tc.wantWinStart*2, we)
-			require.True(t, strings.HasSuffix(window, statement))
-			require.Equal(t, statement, window[ws/2:we/2+1])
-		})
-	}
-
-	t.Run("an end offset of -1 resolved to the length of the text", func(t *testing.T) {
-		preamble := "/* c */" + strings.Repeat("x", 3*fullQueryTextWindowChars) + "/* near */ "
-		text := preamble + statement
-		start := len(preamble) * 2
-		end := len(text) * 2 // DATALENGTH, what the query returns in place of -1
-		window, ws, we := windowFullQueryText(text, start, end)
-		require.Len(t, window, fullQueryTextWindowChars+len(statement))
-		require.Equal(t, extractCleanText(text, start, end), extractCleanText(window, ws, we))
-		require.True(t, strings.HasPrefix(extractCleanText(window, ws, we), "/* near */"))
-	})
-}
-
-func TestWindowedFullQueryTextWithNonASCIIText(t *testing.T) {
-	const statement = "SELECT n FROM orders WHERE note = N'caf\u00e9 \U0001F600' AND id = 42"
-	emoji := "\U0001F600"
-	keys := []string{"nr_service_guid"}
+// TestPlaceholderMatchesWholeBatchOutput checks that the statement text, the characters before it and the
+// placeholder rule give the text that obfuscating the whole batch gives, and that the hash never depends on it.
+func TestPlaceholderMatchesWholeBatchOutput(t *testing.T) {
+	const statement = "SELECT a, b FROM orders WHERE id = 42"
+	trailing := "; " + strings.Repeat("y", 1024)
+	obf := newObfuscator()
 
 	for name, tc := range map[string]struct {
-		before string
-		// commentInWindow is false when the only comment before the statement is too far back for the window.
-		commentInWindow bool
+		preamble string
+		// sameAsWholeBatch is false where the last comment is farther than the prefix before the statement.
+		sameAsWholeBatch bool
 	}{
-		"a comment with accents and Japanese text": {"/* nr_service_guid=A, note=caf\u00e9 \u65e5\u672c\u8a9e */ ", true},
-		"a comment with an emoji":                  {"/* nr_service_guid=A " + emoji + " */ ", true},
-		"emoji before the comment":                 {strings.Repeat(emoji, 200) + "; /* c */ ", true},
-		"emoji and no comment in the window":       {strings.Repeat(emoji, 300) + "; ", false},
+		"a comment directly before":                {"/* nr_service_guid=A */ ", true},
+		"a comment and no space":                   {"/* nr_service_guid=A */", true},
+		"newlines after the comment":               {"/* nr_service_guid=A */\r\n\r\n\t ", true},
+		"no comment":                               {"SELECT 1; ", true},
+		"nothing before the statement text":        {"BEGIN ", true},
+		"a 100000 character comment":               {"/* " + strings.Repeat("p", 100000) + " */ ", true},
+		"two comments":                             {"/* a */ /* b */ ", true},
+		"parameters and a comment":                 {"(@p1 int)/* a */ ", true},
+		"a comment inside a procedure":             {"CREATE PROCEDURE p AS BEGIN SET NOCOUNT ON; /* a */ SELECT 1; /* nr_service_guid=B */ ", true},
+		"the comment and the statement are close":  {"/* c */ ", true},
+		"whitespace up to the limit":               {"/* a */" + strings.Repeat(" ", fullQueryTextPrefixChars-len("*/")), true},
+		"a comment far before the statement":       {"/* a */ SELECT 1; " + strings.Repeat("y", 1024) + " ", false},
+		"whitespace beyond the limit":              {"/* a */" + strings.Repeat(" ", fullQueryTextPrefixChars+1), false},
+		"a comment at the start of a longer batch": {"/* a */ SELECT 1; SELECT 2; ", true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// Enough text before the statement that the window starts after the start of the batch.
-			filler := strings.Repeat("\u00e9", fullQueryTextWindowChars+500)
-			preamble := "/* nr_service_guid=GUID-1 */ " + filler + "; " + tc.before
-			text := preamble + statement + "; " + strings.Repeat("y", 128)
-			start := utf16Bytes(preamble)
-			end := start + utf16Bytes(statement) - 2
+			text := tc.preamble + statement + trailing
+			start := len(tc.preamble) * 2
+			end := start + (len(statement)-1)*2
+			whole, err := obf.obfuscateFullSQLString(text, start, end)
+			require.NoError(t, err)
+			only, ws, we := statementOnlyText(text, start, end)
+			stmtOut, err := obf.obfuscateFullSQLString(only, ws, we)
+			require.NoError(t, err)
+			got := withBlockCommentPlaceholder(stmtOut, precedingText(text, start))
 
-			window, ws, we := windowFullQueryTextUTF16(text, start, end)
-			require.Positive(t, start/2-ws/2, "the window must start after the start of the batch")
-			require.Less(t, len(window), len(text))
-			require.Equal(t, statement, string(utf16.Decode(utf16.Encode([]rune(window))[ws/2:we/2+1])))
-
-			whole := extractCleanText(text, start, end)
-			got := extractCleanText(window, ws, we)
-			if tc.commentInWindow {
+			if tc.sameAsWholeBatch {
 				require.Equal(t, whole, got)
-				require.True(t, strings.HasPrefix(got, "/*"))
 			} else {
-				// The comment at the start of the batch is out of the window, so the text is the statement alone.
 				require.NotEqual(t, whole, got)
-				require.Equal(t, statement, got)
+				require.Equal(t, blockCommentPlaceholder+got, whole)
 			}
-
-			// The tag comes from the head, which holds characters from the start of the batch.
-			head := string(utf16.Decode(utf16.Encode([]rune(text))[:fullQueryTextHeadChars]))
-			require.Equal(t, "nr_service_guid=GUID-1", sqlcomments.ExtractAndFilterComments(commentSourceText(window, head, ws), keys))
+			_, wholeHash := sqlnormalizer.NormalizeSQLAndHash(whole)
+			_, gotHash := sqlnormalizer.NormalizeSQLAndHash(got)
+			_, bareHash := sqlnormalizer.NormalizeSQLAndHash(stmtOut)
+			require.Equal(t, wholeHash, gotHash)
+			require.Equal(t, wholeHash, bareHash)
 		})
 	}
+}
+
+// TestTopQueryGroupingStepDoesNotReadBatchText guards the first step of the top-query SQL: it runs for every
+// cached statement before the lookback filter, so it must take the database and object id from the plan
+// attributes and not call dm_exec_sql_text, which materializes the whole batch text of each statement.
+func TestTopQueryGroupingStepDoesNotReadBatchText(t *testing.T) {
+	query := getSQLServerQueryTextAndPlanQuery()
+	end := strings.Index(query, "proc_stats AS")
+	require.Positive(t, end)
+	grouping := regexp.MustCompile(`--[^\n]*`).ReplaceAllString(query[:end], "")
+	require.NotContains(t, grouping, "dm_exec_sql_text")
+	require.Contains(t, grouping, "dm_exec_plan_attributes")
 }
 
 func TestCommentSourceTextCases(t *testing.T) {
@@ -561,25 +480,55 @@ func TestCommentSourceTextCases(t *testing.T) {
 	})
 }
 
-// TestREADMEDocumentsTheWindowAndHeadSizes keeps the sizes in the README the sizes the receiver uses.
-func TestREADMEDocumentsTheWindowAndHeadSizes(t *testing.T) {
+func TestREADMEDocumentsTheHeadAndPrefixSizes(t *testing.T) {
 	readme, err := os.ReadFile("README.md")
 	require.NoError(t, err)
 	withComma := func(n int) string { return fmt.Sprintf("%d,%03d", n/1000, n%1000) }
-	require.Equal(t, 65536, fullQueryTextWindowChars)
-	require.Equal(t, 16384, fullQueryTextHeadChars)
-	require.Contains(t, string(readme), withComma(fullQueryTextWindowChars)+" characters before the statement")
-	require.Contains(t, string(readme), withComma(fullQueryTextHeadChars)+" characters of the batch")
+	require.Equal(t, 4000, fullQueryTextHeadChars)
+	require.Equal(t, 256, fullQueryTextPrefixChars)
+	require.Contains(t, string(readme), "first "+withComma(fullQueryTextHeadChars)+" characters of the batch")
+	require.Contains(t, string(readme), "the "+strconv.Itoa(fullQueryTextPrefixChars)+" characters before the statement")
 }
 
-// TestTopQueryGroupingStepDoesNotReadBatchText guards the first step of the top-query SQL: it runs for every
-// cached statement before the lookback filter, so it must take the database and object id from the plan
-// attributes and not call dm_exec_sql_text, which materializes the whole batch text of each statement.
-func TestTopQueryGroupingStepDoesNotReadBatchText(t *testing.T) {
-	query := getSQLServerQueryTextAndPlanQuery()
-	end := strings.Index(query, "proc_stats AS")
-	require.Positive(t, end)
-	grouping := regexp.MustCompile(`--[^\n]*`).ReplaceAllString(query[:end], "")
-	require.NotContains(t, grouping, "dm_exec_sql_text")
-	require.Contains(t, grouping, "dm_exec_plan_attributes")
+func TestQueryTemplatesPlanGroupingAndFallback(t *testing.T) {
+	for name, tc := range map[string]struct {
+		query    string
+		parts    []string
+		notParts []string
+	}{
+		"top query": {
+			query: getSQLServerQueryTextAndPlanQuery(),
+			parts: []string{
+				// the plan of the statement
+				"OUTER APPLY sys.dm_exec_text_query_plan(qs.query_plan_handle, stats.statement_start_offset, stats.statement_end_offset)",
+				// the object id is only the object id for plans of objects
+				"CASE WHEN cp.objtype IS NULL OR cp.objtype IN ('Adhoc', 'Prepared') THEN NULL ELSE pa.objectid END",
+				"WHERE a.attribute IN ('objectid', 'dbid')",
+				"DB_NAME(st1.dbid)",
+				// an end offset of -1 is the end of the batch, in the statement text and in the returned offset
+				"WHEN -1 THEN DATALENGTH(st.text) ELSE stats.statement_end_offset END",
+				// nothing is returned unless the text is collected
+				"WHEN @collectFullText = 0 THEN N''",
+			},
+			notParts: []string{"dm_exec_query_plan(", "CROSS APPLY sys.dm_exec_sql_text(qs.plan_handle)"},
+		},
+		"query sample": {
+			query: getSQLServerQuerySamplesQuery(),
+			parts: []string{
+				"WHEN @collectFullText = 0 THEN N''",
+				"WHEN -1 THEN DATALENGTH(o.TEXT) ELSE r.statement_end_offset END",
+				// without batch text the input buffer is returned whole, with the offsets as they are
+				"ELSE COALESCE(o.TEXT, ib.event_info, '')",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, part := range tc.parts {
+				require.Contains(t, tc.query, part)
+			}
+			for _, part := range tc.notParts {
+				require.NotContains(t, tc.query, part)
+			}
+		})
+	}
 }

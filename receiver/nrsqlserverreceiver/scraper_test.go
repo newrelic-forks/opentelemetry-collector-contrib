@@ -1944,72 +1944,69 @@ func (c fullTextRowsClient) QueryRows(ctx context.Context, args ...any) ([]sqlqu
 	return rows, err
 }
 
-// TestFullQueryTextOfWindowedRows feeds rows shaped like the SQL output for a statement after offset 0 (the text
-// from the window start to the statement end, offsets relative to it, and the head of the batch) through both
-// event collections, and checks the text, the comment tag and the hash that reach the log record.
-func TestFullQueryTextOfWindowedRows(t *testing.T) {
+// TestFullQueryTextOfStatementAfterOffsetZero feeds rows shaped like the SQL output for a statement after offset 0
+// (the statement text, the head of the batch and the characters before the statement) through both event
+// collections, and checks the text, the comment tag and the hash that reach the log record.
+func TestFullQueryTextOfStatementAfterOffsetZero(t *testing.T) {
 	const (
 		statement = "SELECT a FROM t WHERE id = 5"
 		textAttr  = "db.query.full_text"
 		guidAttr  = "db.query.comment_tags.nr_service_guid"
 		hashAttr  = "db.query.text.normalized.hash"
 	)
+	end := strconv.Itoa((len(statement) - 1) * 2)
 	_, wantHash := sqlnormalizer.NormalizeSQLAndHash("SELECT a FROM t WHERE id = ?")
-
-	// windowRow is the row for a window that is the given text before the statement, then the statement.
-	windowRow := func(beforeStatement, head string) map[string]string {
-		start := utf16Bytes(beforeStatement)
-		return map[string]string{
-			"full_query_text":        beforeStatement + statement,
-			"statement_start_offset": strconv.Itoa(start),
-			"statement_end_offset":   strconv.Itoa(start + (len(statement)-1)*2),
-			"full_query_text_head":   head,
-		}
-	}
 	longHead := ("/* nr_service_guid=G-LONG,filler=" + strings.Repeat("z", 2*fullQueryTextHeadChars) + " */ SELECT 1; ")[:fullQueryTextHeadChars]
-	batchHead := "/* nr_service_guid=G-1 */ SELECT 1; "
 
 	tests := map[string]struct {
-		row      map[string]string
+		override map[string]string
 		wantText string
 		wantGUID string
 	}{
-		"a window with a comment directly before the statement": {
-			row:      windowRow("x; /* note */ ", batchHead),
+		"a comment directly before the statement": {
+			override: map[string]string{
+				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
+				"full_query_text_head":   "/* nr_service_guid=G-1 */ SELECT 1; /* note */ SELECT 2; ",
+				"full_query_text_prefix": "SELECT 2; /* note */\r\n ",
+			},
 			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
 		},
-		"a window with no comment": {
-			row:      windowRow("x; ", batchHead),
-			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+		"a comment and a statement before the statement": {
+			override: map[string]string{
+				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
+				"full_query_text_head":   "/* nr_service_guid=G-1 */ SELECT 1; /* note */ SELECT 2; ",
+				"full_query_text_prefix": "/* note */ SELECT 2; ",
+			},
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
 		},
-		"a window in a batch shorter than the window": {
-			// The text starts at the start of the batch, so there is no head and the tag is read from the text.
-			row:      windowRow("/* nr_service_guid=G-2 */ SELECT 1; /* note */ ", ""),
+		"a comment that starts before the characters returned": {
+			override: map[string]string{
+				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
+				"full_query_text_head":   "/* nr_service_guid=G-1 */ SELECT 1; ",
+				"full_query_text_prefix": strings.Repeat("p", fullQueryTextPrefixChars-3) + " */",
+			},
+			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
+		},
+		"the whole batch at offset 0": {
+			override: map[string]string{
+				"full_query_text": "/* nr_service_guid=G-2 */ " + statement, "statement_start_offset": "0",
+				"statement_end_offset": strconv.Itoa((len("/* nr_service_guid=G-2 */ "+statement) - 1) * 2),
+				"full_query_text_head": "", "full_query_text_prefix": "",
+			},
 			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-2",
 		},
-		"parameter declarations before the leading comment of the head": {
-			row:      windowRow("x; ", "(@p1 int)/* nr_service_guid=G-3 */ SELECT 1; "),
-			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "G-3",
-		},
-		"a statement at offset 0 keeps the whole batch": {
-			row: map[string]string{
-				"full_query_text":        "/* nr_service_guid=G-4 */ " + statement,
-				"statement_start_offset": "0",
-				"statement_end_offset":   strconv.Itoa((len("/* nr_service_guid=G-4 */ "+statement) - 1) * 2),
-				"full_query_text_head":   "",
+		"a leading comment longer than the head": {
+			override: map[string]string{
+				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
+				"full_query_text_head":   longHead,
+				"full_query_text_prefix": "SELECT 2; ",
 			},
-			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-4",
-		},
-		"text that is not ASCII in the window": {
-			row:      windowRow("caf\u00e9 \U0001F600; /* note */ ", batchHead),
-			wantText: "? SELECT a FROM t WHERE id = ?", wantGUID: "G-1",
-		},
-		"a window after the batch start and no head": {
-			row:      windowRow("x; ", ""),
 			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "",
 		},
-		"a leading comment longer than the head": {
-			row:      windowRow("x; ", longHead),
+		"columns the query did not return": {
+			override: map[string]string{
+				"full_query_text": statement, "statement_start_offset": "0", "statement_end_offset": end,
+			},
 			wantText: "SELECT a FROM t WHERE id = ?", wantGUID: "",
 		},
 	}
@@ -2046,7 +2043,7 @@ func TestFullQueryTextOfWindowedRows(t *testing.T) {
 						topQueryCount:       200,
 						maxRowsPerQuery:     100,
 					},
-					override: tc.row,
+					override: tc.override,
 				}
 				seedTopQueryCacheForTests(scraper)
 				logs, err := scraper.ScrapeLogs(t.Context())
