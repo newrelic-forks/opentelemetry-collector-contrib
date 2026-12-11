@@ -113,7 +113,7 @@ func TestQuerySampleFailedRunStillPacesNextRun(t *testing.T) {
 // The rows read so far must be dropped, not emitted as a complete sample.
 func TestQuerySampleTimeoutCancelsRunAndDropsPartialRows(t *testing.T) {
 	scraper := newQuerySamplePacingScraper(t, time.Minute)
-	scraper.config.QuerySample.Timeout = 50 * time.Millisecond
+	scraper.config.QuerySample.QueryTimeout = 50 * time.Millisecond
 	scraper.client = deadlineClient{inner: &sampleRunClient{run: func(ctx context.Context) ([]sqlquery.StringMap, error) {
 		if err := awaitDeadline(ctx); err != nil {
 			return nil, err

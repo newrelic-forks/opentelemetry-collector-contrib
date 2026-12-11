@@ -35,8 +35,8 @@ $defs:
       max_rows_per_query:
         type: integer
         x-customType: uint64
-      timeout:
-        description: Timeout bounds one query sample run, including its idle-blocker lookup. The next run starts on the first collection tick at least a tenth of collection_interval after this one ends, so a longer timeout means more time spent on the server. Zero means no timeout.
+      query_timeout:
+        description: QueryTimeout bounds one query sample run, including its idle-blocker lookup. The next run starts on the first collection tick at least a tenth of collection_interval after this one ends, so a longer timeout means more time spent on the server. Zero means no timeout.
         type: string
         format: duration
   top_procedure_collection:
@@ -50,8 +50,8 @@ $defs:
       max_procedure_sample_count:
         type: integer
         x-customType: uint
-      timeout:
-        description: Timeout bounds one top procedure run. Zero means no timeout.
+      query_timeout:
+        description: QueryTimeout bounds one top procedure run. Zero means no timeout.
         type: string
         format: duration
       top_procedure_count:
@@ -78,8 +78,8 @@ $defs:
       max_query_sample_count:
         type: integer
         x-customType: uint
-      timeout:
-        description: Timeout bounds one top query run. Zero means no timeout.
+      query_timeout:
+        description: QueryTimeout bounds one top query run. Zero means no timeout.
         type: string
         format: duration
       top_query_count:

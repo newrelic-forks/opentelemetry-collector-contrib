@@ -69,17 +69,17 @@ func TestValidateTimeouts(t *testing.T) {
 		wantErr string
 	}{
 		"defaults are valid":                        {mutate: func(*Config) {}},
-		"zero means no timeout":                     {mutate: func(c *Config) { c.QuerySample.Timeout = 0 }},
-		"query sample timeout negative":             {mutate: func(c *Config) { c.QuerySample.Timeout = -time.Second }, wantErr: "query_sample_collection.timeout"},
-		"query sample timeout longer than interval": {mutate: func(c *Config) { c.QuerySample.Timeout = 30 * time.Second }},
+		"zero means no timeout":                     {mutate: func(c *Config) { c.QuerySample.QueryTimeout = 0 }},
+		"query sample timeout negative":             {mutate: func(c *Config) { c.QuerySample.QueryTimeout = -time.Second }, wantErr: "query_sample_collection.query_timeout"},
+		"query sample timeout longer than interval": {mutate: func(c *Config) { c.QuerySample.QueryTimeout = 30 * time.Second }},
 		"negative query timeout":                    {mutate: func(c *Config) { c.QueryTimeout = -time.Second }, wantErr: "query_timeout"},
 		"negative top procedure timeout": {
-			mutate:  func(c *Config) { c.TopProcedureCollection.Timeout = -time.Second },
-			wantErr: "top_procedure_collection.timeout",
+			mutate:  func(c *Config) { c.TopProcedureCollection.QueryTimeout = -time.Second },
+			wantErr: "top_procedure_collection.query_timeout",
 		},
 		"negative top query timeout": {
-			mutate:  func(c *Config) { c.TopQueryCollection.Timeout = -time.Second },
-			wantErr: "top_query_collection.timeout",
+			mutate:  func(c *Config) { c.TopQueryCollection.QueryTimeout = -time.Second },
+			wantErr: "top_query_collection.query_timeout",
 		},
 	}
 
@@ -149,7 +149,7 @@ func TestQueryTimeoutCancelsMetricScrape(t *testing.T) {
 
 func TestQueryTimeoutCancelsTopQuery(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.TopQueryCollection.Timeout = 50 * time.Millisecond
+	cfg.TopQueryCollection.QueryTimeout = 50 * time.Millisecond
 	s := newTimeoutTestScraper(t, getSQLServerQueryTextAndPlanQuery(), cfg, blockingRunClient())
 
 	logs, err := s.ScrapeLogs(t.Context())
@@ -161,7 +161,7 @@ func TestQueryTimeoutCancelsTopQuery(t *testing.T) {
 // there, not only in the test that wires deadlineClient by hand.
 func TestQueryTimeoutCancelsQuerySample(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.QuerySample.Timeout = 50 * time.Millisecond
+	cfg.QuerySample.QueryTimeout = 50 * time.Millisecond
 	s := newTimeoutTestScraper(t, getSQLServerQuerySamplesQuery(), cfg, blockingRunClient())
 
 	logs, err := s.ScrapeLogs(t.Context())
@@ -171,7 +171,7 @@ func TestQueryTimeoutCancelsQuerySample(t *testing.T) {
 
 func TestQueryTimeoutCancelsTopProcedure(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.TopProcedureCollection.Timeout = 50 * time.Millisecond
+	cfg.TopProcedureCollection.QueryTimeout = 50 * time.Millisecond
 	s := newTimeoutTestScraper(t, getSQLServerTopProcedureQuery(""), cfg, blockingRunClient())
 
 	logs, err := s.ScrapeLogs(t.Context())
@@ -183,7 +183,7 @@ func TestQueryTimeoutCancelsTopProcedure(t *testing.T) {
 // start the same slow query again.
 func TestTimedOutTopQueryPacesNextRun(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.TopQueryCollection.Timeout = 50 * time.Millisecond
+	cfg.TopQueryCollection.QueryTimeout = 50 * time.Millisecond
 	client := blockingRunClient()
 	s := newTimeoutTestScraper(t, getSQLServerQueryTextAndPlanQuery(), cfg, client)
 
@@ -199,7 +199,7 @@ func TestTimedOutTopQueryPacesNextRun(t *testing.T) {
 // A timed-out top procedure run must still pace the next run, as the top query does.
 func TestTimedOutTopProcedurePacesNextRun(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.TopProcedureCollection.Timeout = 50 * time.Millisecond
+	cfg.TopProcedureCollection.QueryTimeout = 50 * time.Millisecond
 	client := blockingRunClient()
 	s := newTimeoutTestScraper(t, getSQLServerTopProcedureQuery(""), cfg, client)
 
