@@ -2127,7 +2127,7 @@ func TestNormalizedHashWithoutFullQueryText(t *testing.T) {
 		"disabled uses the statement text":             {row: withStatement(nil), wantHash: wantHash},
 		"disabled ignores any full text returned":      {row: withStatement(fullRow), wantHash: wantHash},
 		"enabled uses the full text":                   {collectFull: true, row: withStatement(fullRow), wantHash: wantHash, wantFull: true},
-		"enabled with empty full text has no hash":     {collectFull: true, row: withStatement(map[string]string{"full_query_text": ""}), wantHash: ""},
+		"enabled with empty full text uses statement":  {collectFull: true, row: withStatement(map[string]string{"full_query_text": ""}), wantHash: wantHash},
 		"enabled with unparsable offsets still hashes": {collectFull: true, row: withStatement(map[string]string{"full_query_text": statement, "statement_start_offset": "bad", "statement_end_offset": "bad"}), wantHash: wantHash, wantFull: true},
 	}
 

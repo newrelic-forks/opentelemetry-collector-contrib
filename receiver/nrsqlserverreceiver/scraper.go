@@ -3255,9 +3255,10 @@ func (s *sqlServerScraperHelper) recordDatabaseQueryTextAndPlan(ctx context.Cont
 					dbQueryTextNormalizedHashVal = normalizedQueryTextHash(obfuscated)
 				}
 			}
-		} else {
-			// Full text is not collected, so hash the statement text. When it is collected, an empty or
-			// unobfuscatable full text leaves the hash empty, so that failure stays visible.
+		}
+		// Fall back to the statement text when the full text is not collected, is empty, or could not be
+		// obfuscated (that error is logged above), so the record always has a hash.
+		if dbQueryTextNormalizedHashVal == "" {
 			dbQueryTextNormalizedHashVal = s.statementTextHash(row[queryText])
 		}
 
@@ -3674,9 +3675,10 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 					dbQueryTextNormalizedHashVal = normalizedQueryTextHash(obfuscated)
 				}
 			}
-		} else {
-			// Full text is not collected, so hash the statement text. When it is collected, an empty or
-			// unobfuscatable full text leaves the hash empty, so that failure stays visible.
+		}
+		// Fall back to the statement text when the full text is not collected, is empty, or could not be
+		// obfuscated (that error is logged above), so the record always has a hash.
+		if dbQueryTextNormalizedHashVal == "" {
 			dbQueryTextNormalizedHashVal = s.statementTextHash(row[statementText])
 		}
 
