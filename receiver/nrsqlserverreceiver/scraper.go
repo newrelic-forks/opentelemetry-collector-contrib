@@ -3238,7 +3238,7 @@ func (s *sqlServerScraperHelper) recordDatabaseQueryTextAndPlan(ctx context.Cont
 
 		databaseNameVal := row[databaseName]
 
-		var fullQueryTextVal, dbSQLCommentsVal, nrServiceGUIDVal, dbQueryTextNormalizedHashVal string
+		var fullQueryTextVal, dbSQLCommentsVal, nrServiceGUIDVal string
 		if s.config.TopQueryCollection.CollectFullQueryText {
 			rawFullText := row[fullQueryText]
 			if rawFullText != "" {
@@ -3252,15 +3252,11 @@ func (s *sqlServerScraperHelper) recordDatabaseQueryTextAndPlan(ctx context.Cont
 					s.logger.Error(fmt.Sprintf("failed to obfuscate full SQL text: %v", err))
 				} else {
 					fullQueryTextVal = obfuscated
-					dbQueryTextNormalizedHashVal = normalizedQueryTextHash(obfuscated)
 				}
 			}
 		}
-		// Fall back to the statement text when the full text is not collected, is empty, or could not be
-		// obfuscated (that error is logged above), so the record always has a hash.
-		if dbQueryTextNormalizedHashVal == "" {
-			dbQueryTextNormalizedHashVal = s.statementTextHash(row[queryText])
-		}
+		// The hash always comes from the statement text, whether or not the full text is collected.
+		dbQueryTextNormalizedHashVal := s.statementTextHash(row[queryText])
 
 		var cached bool
 
@@ -3658,7 +3654,7 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 			continue
 		}
 
-		var fullQueryTextVal, dbSQLCommentsVal, nrServiceGUIDVal, dbQueryTextNormalizedHashVal string
+		var fullQueryTextVal, dbSQLCommentsVal, nrServiceGUIDVal string
 		if s.config.QuerySample.CollectFullQueryText {
 			rawFullText := row[fullQueryTextCol]
 			if rawFullText != "" {
@@ -3672,15 +3668,11 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 					s.logger.Error(fmt.Sprintf("failed to obfuscate full SQL text: %v", err))
 				} else {
 					fullQueryTextVal = obfuscated
-					dbQueryTextNormalizedHashVal = normalizedQueryTextHash(obfuscated)
 				}
 			}
 		}
-		// Fall back to the statement text when the full text is not collected, is empty, or could not be
-		// obfuscated (that error is logged above), so the record always has a hash.
-		if dbQueryTextNormalizedHashVal == "" {
-			dbQueryTextNormalizedHashVal = s.statementTextHash(row[statementText])
-		}
+		// The hash always comes from the statement text, whether or not the full text is collected.
+		dbQueryTextNormalizedHashVal := s.statementTextHash(row[statementText])
 
 		networkPeerAddressVal := row[clientAddress]
 		networkPeerPortVal := s.retrieveValue(row, clientPort, &errs, retrieveInt).(int64)
@@ -3777,12 +3769,12 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 	return resources, errors.Join(errs...)
 }
 
-// statementTextHash returns the normalized hash of a raw statement, obfuscated the same way as the full
-// query text, so the hash matches the one built from the full text and keeps aliases, which the
-// db.query.text obfuscation strips. Comments and parameter declarations around the statement do not change
-// it. The one difference is a statement at offset 0 of a multi-statement batch: the full text then covers
-// the whole batch, while this covers only the statement. It returns an empty string when the statement is
-// empty or cannot be obfuscated.
+// statementTextHash returns the normalized hash of a raw statement. It is used for every record, whether or not
+// the full query text is collected. The statement is obfuscated the same way as the full query text, which
+// keeps aliases that the db.query.text obfuscation strips, so the hash matches the one APM computes for the
+// statement. Comments and parameter declarations around the statement do not change it. APM hashes the whole
+// SQL string it sent, so a statement that is one of several in a batch can still differ from APM. It returns
+// an empty string when the statement is empty or cannot be obfuscated.
 func (s *sqlServerScraperHelper) statementTextHash(rawStatement string) string {
 	if strings.TrimSpace(rawStatement) == "" {
 		return ""

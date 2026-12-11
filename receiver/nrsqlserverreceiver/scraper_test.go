@@ -1960,6 +1960,8 @@ func TestFullQueryTextOfWindowedRows(t *testing.T) {
 	windowRow := func(beforeStatement, head string) map[string]string {
 		start := utf16Bytes(beforeStatement)
 		return map[string]string{
+			"query_text":             statement,
+			"statement_text":         statement,
 			"full_query_text":        beforeStatement + statement,
 			"statement_start_offset": strconv.Itoa(start),
 			"statement_end_offset":   strconv.Itoa(start + (len(statement)-1)*2),
@@ -1993,6 +1995,8 @@ func TestFullQueryTextOfWindowedRows(t *testing.T) {
 		},
 		"a statement at offset 0 keeps the whole batch": {
 			row: map[string]string{
+				"query_text":             statement,
+				"statement_text":         statement,
 				"full_query_text":        "/* nr_service_guid=G-4 */ " + statement,
 				"statement_start_offset": "0",
 				"statement_end_offset":   strconv.Itoa((len("/* nr_service_guid=G-4 */ "+statement) - 1) * 2),
@@ -2067,7 +2071,7 @@ func TestFullQueryTextOfWindowedRows(t *testing.T) {
 				require.Contains(t, got, event, "no %s record was produced", event)
 				assert.Equal(t, tc.wantText, got[event][textAttr], "%s %s", event, textAttr)
 				assert.Equal(t, tc.wantGUID, got[event][guidAttr], "%s %s", event, guidAttr)
-				assert.Equal(t, wantHash, got[event][hashAttr], "%s %s must not depend on the comment before the statement", event, hashAttr)
+				assert.Equal(t, wantHash, got[event][hashAttr], "%s %s is built from the statement, not the full text", event, hashAttr)
 			}
 		})
 	}
@@ -2095,8 +2099,8 @@ func TestNormalizedQueryTextHash(t *testing.T) {
 	}
 }
 
-// TestNormalizedHashWithoutFullQueryText checks that db.query.text.normalized.hash is populated for both event
-// collections whether or not collect_full_query_text is enabled, and that both modes agree for the same statement.
+// TestNormalizedHashWithoutFullQueryText checks that db.query.text.normalized.hash is built from the statement
+// text for both event collections, whether or not collect_full_query_text is enabled and whatever the full text is.
 func TestNormalizedHashWithoutFullQueryText(t *testing.T) {
 	const (
 		statement = "SELECT a FROM t WHERE id = 5"
@@ -2126,7 +2130,8 @@ func TestNormalizedHashWithoutFullQueryText(t *testing.T) {
 	}{
 		"disabled uses the statement text":             {row: withStatement(nil), wantHash: wantHash},
 		"disabled ignores any full text returned":      {row: withStatement(fullRow), wantHash: wantHash},
-		"enabled uses the full text":                   {collectFull: true, row: withStatement(fullRow), wantHash: wantHash, wantFull: true},
+		"enabled uses the statement text":              {collectFull: true, row: withStatement(fullRow), wantHash: wantHash, wantFull: true},
+		"enabled ignores the rest of the batch":        {collectFull: true, row: withStatement(map[string]string{"full_query_text": "SELECT 1; " + statement, "statement_start_offset": "0", "statement_end_offset": "-1"}), wantHash: wantHash, wantFull: true},
 		"enabled with empty full text uses statement":  {collectFull: true, row: withStatement(map[string]string{"full_query_text": ""}), wantHash: wantHash},
 		"enabled with unparsable offsets still hashes": {collectFull: true, row: withStatement(map[string]string{"full_query_text": statement, "statement_start_offset": "bad", "statement_end_offset": "bad"}), wantHash: wantHash, wantFull: true},
 	}
@@ -2191,9 +2196,9 @@ func TestNormalizedHashWithoutFullQueryText(t *testing.T) {
 	}
 }
 
-// TestNormalizedHashMatchesWithAndWithoutFullQueryText checks that a statement gets the same hash whether the
-// hash is built from the full text (collect_full_query_text on) or from the statement text (off), including
-// statements with aliases, which the db.query.text obfuscation strips.
+// TestNormalizedHashMatchesWithAndWithoutFullQueryText checks that a statement gets the same hash with
+// collect_full_query_text on and off, including statements with aliases, which the db.query.text obfuscation
+// strips, and comments or parameter declarations around the statement.
 func TestNormalizedHashMatchesWithAndWithoutFullQueryText(t *testing.T) {
 	const hashAttr = "db.query.text.normalized.hash"
 
