@@ -3255,7 +3255,9 @@ func (s *sqlServerScraperHelper) recordDatabaseQueryTextAndPlan(ctx context.Cont
 				}
 			}
 		}
-		// The hash always comes from the statement text, whether or not the full text is collected.
+		// db.query.text.normalized.hash is built from the statement text only, so every record gets one whether or
+		// not collect_full_query_text is on. The full text above is used for db.query.full_text and the comment
+		// tags, never for the hash.
 		dbQueryTextNormalizedHashVal := s.statementTextHash(row[queryText])
 
 		var cached bool
@@ -3671,7 +3673,9 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 				}
 			}
 		}
-		// The hash always comes from the statement text, whether or not the full text is collected.
+		// db.query.text.normalized.hash is built from the statement text only, so every record gets one whether or
+		// not collect_full_query_text is on. The full text above is used for db.query.full_text and the comment
+		// tags, never for the hash.
 		dbQueryTextNormalizedHashVal := s.statementTextHash(row[statementText])
 
 		networkPeerAddressVal := row[clientAddress]
@@ -3769,12 +3773,19 @@ func (s *sqlServerScraperHelper) recordDatabaseSampleQuery(ctx context.Context) 
 	return resources, errors.Join(errs...)
 }
 
-// statementTextHash returns the normalized hash of a raw statement. It is used for every record, whether or not
-// the full query text is collected. The statement is obfuscated the same way as the full query text, which
-// keeps aliases that the db.query.text obfuscation strips, so the hash matches the one APM computes for the
-// statement. Comments and parameter declarations around the statement do not change it. APM hashes the whole
-// SQL string it sent, so a statement that is one of several in a batch can still differ from APM. It returns
-// an empty string when the statement is empty or cannot be obfuscated.
+// statementTextHash returns db.query.text.normalized.hash for one statement, as an MD5 string.
+//
+// Steps:
+//  1. Obfuscate the raw statement with the same settings as the full query text. This replaces literals with
+//     placeholders and replaces any comment with "?". It does not use the db.query.text obfuscation, because that
+//     strips aliases (AS x) and APM keeps them, so the hashes would differ for every query with an alias.
+//  2. Normalize and hash the result (normalizedQueryTextHash). That step uppercases, removes whitespace, drops
+//     every "?" and takes the MD5, so a leading comment such as an APM tag does not change the hash.
+//
+// The statement is the SUBSTRING of the batch between the statement offsets, so a statement that is one of
+// several in a batch is hashed on its own. APM hashes the whole SQL string it sent, so such a statement can
+// differ from APM. It returns an empty string when the statement is empty or cannot be obfuscated (the failure
+// is logged).
 func (s *sqlServerScraperHelper) statementTextHash(rawStatement string) string {
 	if strings.TrimSpace(rawStatement) == "" {
 		return ""
