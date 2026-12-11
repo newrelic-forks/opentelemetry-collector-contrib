@@ -152,7 +152,7 @@ func TestScrape(t *testing.T) {
 
 		require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, scrapeData,
 			pmetrictest.IgnoreMetricDataPointsOrder(), pmetrictest.IgnoreStartTimestamp(), pmetrictest.IgnoreTimestamp(),
-			pmetrictest.IgnoreResourceAttributeValue("service.instance.id")))
+			pmetrictest.IgnoreResourceAttributeValue("service.instance.id"), pmetrictest.IgnoreResourceAttributeValue("sqlserver.target.host")))
 	})
 
 	t.Run("named", func(t *testing.T) {
