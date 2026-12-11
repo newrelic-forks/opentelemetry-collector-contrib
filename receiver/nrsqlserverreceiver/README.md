@@ -110,9 +110,7 @@ Setting them at the top level of the receiver config is not supported.
   addition to the statement-level substring already captured in `db.query.text`. When enabled,
   `db.query.full_text` is populated on that collection's log records. It does not affect
   `db.query.text.normalized.hash`, which is always computed from the statement text with the same
-  obfuscation as the full text. Comments and parameter declarations around the statement do not change it.
-  APM hashes the whole SQL string it sent, so for a statement that is one of several in a batch the hash can
-  differ from APM's.
+  obfuscation as the full text. 
 - `allowed_comment_keys` (default = empty): Keys to extract from the SQL comments preceding the
   statement into `db.query.comment_tags.*`. Only keys listed here are extracted; all other comment
   content is discarded. Requires `collect_full_query_text` to be enabled on the same collection.
