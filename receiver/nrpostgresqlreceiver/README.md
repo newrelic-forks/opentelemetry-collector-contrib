@@ -63,6 +63,8 @@ Exactly one of the following credential settings is also required:
 
 - `password`: A static PostgreSQL password.
 - `db_auth`: The component ID of a database authentication provider extension. The provider supplies the password, and can optionally override `username`, whenever the receiver opens a connection. `db_auth` and `password` are mutually exclusive.
+  - `db_auth` requires TLS, so `tls.insecure` must be `false`.
+  - Set `tls.insecure_skip_verify: false` and `tls.ca_file` to verify the server certificate. With the default `insecure_skip_verify: true`, the receiver logs a warning at startup.
 
 For example, a provider extension must be declared, referenced from the receiver,
 and enabled in `service.extensions`:
