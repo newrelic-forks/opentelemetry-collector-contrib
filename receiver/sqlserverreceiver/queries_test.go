@@ -108,6 +108,32 @@ func TestQueryTextAndPlanQueryContents(t *testing.T) {
 	}
 }
 
+// TestQueryTextAndPlanQueryInvariants guards the parts of the top query that keep its
+// result set identical to the single-statement form it replaced.
+func TestQueryTextAndPlanQueryInvariants(t *testing.T) {
+	query := getSQLServerQueryTextAndPlanQuery()
+
+	// The plan comes from dm_exec_text_query_plan, fetched once per distinct plan
+	// handle. dm_exec_query_plan converts the plan to xml, which costs about twice as much.
+	require.Contains(t, query, "CROSS APPLY sys.dm_exec_text_query_plan(h.query_plan_handle, 0, -1) AS qp")
+	require.NotContains(t, query, "sys.dm_exec_query_plan(")
+
+	// dm_exec_query_stats returns query_hash and query_plan_hash with trailing 0x00
+	// bytes trimmed. binary(8) would pad them back and change the hex the receiver
+	// reports and uses as its cache key.
+	require.Contains(t, query, "\tquery_hash varbinary(8) NULL,\n")
+	require.Contains(t, query, "\tquery_plan_hash varbinary(8) NULL,\n")
+	require.NotRegexp(t, `(?m)^\s*\w+ binary\(`, query)
+
+	// System procedures have negative object ids and do appear in
+	// dm_exec_procedure_stats, so the procedure stats must not be limited to
+	// positive ids.
+	require.Contains(t, query, "WHERE ps.object_id IN (SELECT object_id FROM @qstats)\n")
+
+	// The INSERT statements must not send row counts ahead of the result set.
+	require.True(t, strings.HasPrefix(query, "SET NOCOUNT ON;\n"))
+}
+
 func TestGetSQLServerQuerySamplesQuery(t *testing.T) {
 	queryTests := []struct {
 		name                     string
