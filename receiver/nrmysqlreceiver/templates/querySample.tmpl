@@ -86,14 +86,15 @@
         -- so the guard (statement.timer_wait > 0) causes MariaDB to fall through to Tier 3.
         -- Math: statement.TIMER_START + statement.TIMER_WAIT ≈ current PS clock, so
         -- elapsed_wait = current_ps_time - wait.TIMER_START. Clamped via GREATEST to
-        -- guard against microsecond read-order skew.
+        -- guard against microsecond read-order skew. CAST to DECIMAL(20,0) prevents
+        -- unsigned-integer wraparound on servers with >213 days of uptime (NR-665151).
         CASE
             WHEN wait.end_event_id IS NULL
                  AND wait.timer_start IS NOT NULL
                  AND statement.timer_start IS NOT NULL
                  AND statement.timer_wait > 0
             THEN GREATEST(
-                     (statement.timer_start + statement.timer_wait - wait.timer_start) / 1e12,
+                     (CAST(statement.timer_start AS DECIMAL(20,0)) + CAST(statement.timer_wait AS DECIMAL(20,0)) - CAST(wait.timer_start AS DECIMAL(20,0))) / 1e12,
                      0)
             ELSE NULL
         END,
@@ -117,7 +118,9 @@
     -- on, MySQL's analogue of query_start on MSSQL. Present unconditionally since
     -- Performance Schema statement instrumentation was introduced (MySQL 5.6+,
     -- MariaDB), so no version gate is needed.
-    COALESCE(statement.TIMER_START, 0) AS statement_timer_start,
+    -- Divided by 1000 (ps → ns) so the value fits in int64: the raw BIGINT UNSIGNED
+    -- overflows int64 after ~107 days of uptime (NR-665151).
+    FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) AS statement_timer_start,
     -- Extension: Get @traceparent from user_variables_by_thread.
     -- This table is available on MySQL 5.7.3+ and MariaDB 10.5.2+.
     -- Use CONVERT for MySQL 8.0+ which stores user variables as binary (VARBINARY);

@@ -230,10 +230,10 @@ type explainProcCache struct {
 type ioWaitsStats struct {
 	schema      string
 	name        string
-	countDelete int64
-	countFetch  int64
-	countInsert int64
-	countUpdate int64
+	countDelete uint64
+	countFetch  uint64
+	countInsert uint64
+	countUpdate uint64
 	timeDelete  int64
 	timeFetch   int64
 	timeInsert  int64
@@ -252,10 +252,10 @@ type indexIoWaitsStats struct {
 type tableStats struct {
 	schema           string
 	name             string
-	rows             int64
-	averageRowLength int64
-	dataLength       int64
-	indexLength      int64
+	rows             uint64
+	averageRowLength uint64
+	dataLength       uint64
+	indexLength      uint64
 }
 
 type autoIncrementStats struct {
@@ -284,31 +284,31 @@ type statementEventStats struct {
 	digest                    string
 	digestText                string
 	sumTimerWait              int64
-	countErrors               int64
-	countWarnings             int64
-	countRowsAffected         int64
-	countRowsSent             int64
-	countRowsExamined         int64
-	countCreatedTmpDiskTables int64
-	countCreatedTmpTables     int64
-	countSortMergePasses      int64
-	countSortRows             int64
-	countNoIndexUsed          int64
+	countErrors               uint64
+	countWarnings             uint64
+	countRowsAffected         uint64
+	countRowsSent             uint64
+	countRowsExamined         uint64
+	countCreatedTmpDiskTables uint64
+	countCreatedTmpTables     uint64
+	countSortMergePasses      uint64
+	countSortRows             uint64
+	countNoIndexUsed          uint64
 }
 
 type tableLockWaitEventStats struct {
 	schema                        string
 	name                          string
-	countReadNormal               int64
-	countReadWithSharedLocks      int64
-	countReadHighPriority         int64
-	countReadNoInsert             int64
-	countReadExternal             int64
-	countWriteAllowWrite          int64
-	countWriteConcurrentInsert    int64
-	countWriteLowPriority         int64
-	countWriteNormal              int64
-	countWriteExternal            int64
+	countReadNormal               uint64
+	countReadWithSharedLocks      uint64
+	countReadHighPriority         uint64
+	countReadNoInsert             uint64
+	countReadExternal             uint64
+	countWriteAllowWrite          uint64
+	countWriteConcurrentInsert    uint64
+	countWriteLowPriority         uint64
+	countWriteNormal              uint64
+	countWriteExternal            uint64
 	sumTimerReadNormal            int64
 	sumTimerReadWithSharedLocks   int64
 	sumTimerReadHighPriority      int64
@@ -421,10 +421,10 @@ type querySample struct {
 	waitTime           float64
 	statementTimerWait float64
 	traceparent        string
-	// statementTimerStart is TIMER_START from events_statements_current: an
-	// internal, monotonically increasing picosecond counter (not wall-clock
-	// time) that changes only when a new statement begins on this thread.
-	// Used as a stable per-execution key, MySQL's analog of query_start.
+	// statementTimerStart is TIMER_START / 1000 from events_statements_current:
+	// a monotonically increasing nanosecond counter (not wall-clock time) that
+	// changes only when a new statement begins on this thread. Divided in SQL
+	// to prevent int64 overflow after ~107 days of uptime (NR-665151).
 	statementTimerStart int64
 	// blockerDetails is the raw "[{\"thread_id\":..,\"session_id\":..}, ...]" JSON
 	// array produced by querySample.tmpl — one entry per concurrent InnoDB
@@ -451,8 +451,8 @@ type topQuery struct {
 	querySampleText string
 	// sumRowsExamined and sumRowsSent are raw cumulative counters from
 	// events_statements_summary_by_digest, diffed the same way as countStar.
-	sumRowsExamined int64
-	sumRowsSent     int64
+	sumRowsExamined uint64
+	sumRowsSent     uint64
 }
 
 var _ client = (*mySQLClient)(nil)
@@ -1308,7 +1308,8 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 			}
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+			// Skip the bad row rather than aborting the whole batch (NR-665151).
+			continue
 		}
 
 		s.processlistHost, s.clientPort = splitClientHostPort(s.processlistHost)
