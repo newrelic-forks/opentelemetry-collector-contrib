@@ -1424,9 +1424,20 @@ func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererro
 	}
 
 	sumTimerWaitNsDiff := make([]int64, len(queries))
+	// count_star and the row counters are diffed here too, for every fetched
+	// digest, so that every delta on an emitted row covers the same interval as
+	// the sum_timer_wait delta that selected it. Diffing them only for emitted
+	// rows reported 0 on a digest's first emission and, for a digest that left
+	// the top N and came back, counted executions from several intervals.
+	counterDiffs := make(map[string]topQueryCounterDiffs, len(queries))
 	for i, q := range queries {
 		if cached, diff := m.cacheAndDiff(q.schemaName, q.digest, "sum_timer_wait", q.sumTimerWaitNs); cached && diff > 0 {
 			sumTimerWaitNsDiff[i] = diff
+		}
+		counterDiffs[q.schemaName+"-"+q.digest] = topQueryCounterDiffs{
+			countStar:    m.cachedDiff(q.schemaName, q.digest, "count_star", q.countStar),
+			rowsExamined: m.cachedDiff(q.schemaName, q.digest, "sum_rows_examined", q.sumRowsExamined),
+			rowsSent:     m.cachedDiff(q.schemaName, q.digest, "sum_rows_sent", q.sumRowsSent),
 		}
 	}
 
@@ -1447,19 +1458,8 @@ func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererro
 
 		sumTimerWaitVal := float64(sumTimerWaitNsDiff[i]) / 1_000_000_000.0 // nanoseconds to seconds
 
-		cached, countStarVal := m.cacheAndDiff(q.schemaName, q.digest, "count_star", q.countStar)
-		if !cached {
-			countStarVal = 0
-		}
-
-		cachedExamined, rowsExaminedVal := m.cacheAndDiff(q.schemaName, q.digest, "sum_rows_examined", q.sumRowsExamined)
-		if !cachedExamined {
-			rowsExaminedVal = 0
-		}
-		cachedSent, rowsSentVal := m.cacheAndDiff(q.schemaName, q.digest, "sum_rows_sent", q.sumRowsSent)
-		if !cachedSent {
-			rowsSentVal = 0
-		}
+		diffs := counterDiffs[q.schemaName+"-"+q.digest]
+		countStarVal, rowsExaminedVal, rowsSentVal := diffs.countStar, diffs.rowsExamined, diffs.rowsSent
 
 		obfuscatedQuery, err := m.obfuscator.obfuscateSQLStringWithComment(q.digestText, q.querySampleText)
 		if err != nil {
@@ -1911,6 +1911,24 @@ func (m *mySQLScraper) cacheAndDiff(schemaName, digest, column string, val int64
 	}
 
 	return true, 0
+}
+
+// topQueryCounterDiffs holds a digest's count_star, sum_rows_examined and
+// sum_rows_sent deltas since the previous top-query scrape.
+type topQueryCounterDiffs struct {
+	countStar    int64
+	rowsExamined int64
+	rowsSent     int64
+}
+
+// cachedDiff is cacheAndDiff for counters that are reported as deltas: it
+// returns 0 the first time a key is seen, when there is no earlier value.
+func (m *mySQLScraper) cachedDiff(schemaName, digest, column string, val int64) int64 {
+	cached, diff := m.cacheAndDiff(schemaName, digest, column, val)
+	if !cached {
+		return 0
+	}
+	return diff
 }
 
 // sortTopQueries sorts the top queries based on the `values` slice in descending order and returns the first M(M=maximum) queries
