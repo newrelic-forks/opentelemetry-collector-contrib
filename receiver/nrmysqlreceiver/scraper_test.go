@@ -1728,6 +1728,17 @@ type mockClient struct {
 	replicaStatusFile            string
 	querySamplesFile             string
 	topQueriesFile               string
+	topProcedures                []topProcedure
+	topProceduresErr             error
+	procedureStatements          []procedureStatement
+	procedureStatementsErr       error
+	statementCalls               int
+	topProcedureCalls            int
+	uptime                       time.Duration
+	uptimeErr                    error
+	definitions                  []procedureDefinition
+	definitionsErr               error
+	definitionCalls              [][]topProcedure
 	checkDBAvailabilityErr       error
 	checkDBAvailabilityCallCount int
 	queryExecutionTime           float64
