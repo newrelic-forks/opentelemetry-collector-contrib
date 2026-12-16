@@ -1,0 +1,20 @@
+# One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
+change_type: bug_fix
+
+# The name of the component, or a single word describing the area of concern, (e.g. receiver/filelog)
+component: receiver/nrmysql
+
+# A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
+note: Report `count_star`, `examined_rows` and `returned_rows` on `db.server.top_query` for the same interval as `sum_timer_wait`.
+
+# Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
+issues: [665429]
+
+# (Optional) One or more lines of additional information to render under the primary note.
+subtext: |
+  Tracked internally as NR-665429.
+  The three counters were diffed only for emitted rows, so a digest's first
+  report had them at 0, and a digest that came back into the top N reported
+  executions and rows from several intervals against one interval of time.
+
+change_logs: [user]
