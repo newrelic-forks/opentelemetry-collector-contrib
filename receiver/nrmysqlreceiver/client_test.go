@@ -4,6 +4,7 @@
 package nrmysqlreceiver
 
 import (
+	"bytes"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"text/template"
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
@@ -946,6 +948,26 @@ func TestDBVersionHelperMethods(t *testing.T) {
 	t.Run("systemName zero value defaults to mysql", func(t *testing.T) {
 		assert.Equal(t, "mysql", dbVersion{}.systemName())
 	})
+}
+
+// TestQuerySampleTemplateSkipsFinishedStatements checks that a thread whose
+// statement has ended is sampled only while it is inside an open transaction.
+func TestQuerySampleTemplateSkipsFinishedStatements(t *testing.T) {
+	tmpl := template.Must(template.New("querySample").Option("missingkey=error").Parse(querySampleTemplate))
+	for _, supportsDataLockWaits := range []bool{true, false} {
+		var buf bytes.Buffer
+		require.NoError(t, tmpl.Execute(&buf, map[string]any{
+			"limit":                 uint64(100),
+			"supportsProcesslist":   true,
+			"supportsDataLockWaits": supportsDataLockWaits,
+		}))
+		// Whitespace is collapsed so the assertion pins the grouping, not the indentation.
+		rendered := strings.Join(strings.Fields(buf.String()), " ")
+		assert.Contains(t, rendered, "AND ( statement.end_event_id IS NULL OR EXISTS ( SELECT 1 "+
+			"FROM performance_schema.events_transactions_current AS trx "+
+			"WHERE trx.thread_id = thread.thread_id AND trx.state = 'ACTIVE' ) )",
+			"a thread whose statement has ended must be sampled only while its transaction is open")
+	}
 }
 
 func TestSplitClientHostPort(t *testing.T) {
