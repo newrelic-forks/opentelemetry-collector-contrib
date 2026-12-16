@@ -4,6 +4,7 @@
 package nrmysqlreceiver
 
 import (
+	"bytes"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"text/template"
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
@@ -378,6 +380,103 @@ func mustParseVersion(t *testing.T, v string) *version.Version {
 
 // TestDBVersionCapabilities tests the capability predicates on the dbVersion struct
 // for MySQL 8+, MySQL 5.7, MariaDB 10.x, and MariaDB 11.x.
+// TestClientStatementsStartWithIgnoreMarker checks that every statement the
+// client sends starts with ignoreMarker. The query sample and top query
+// templates leave out statements that start with it; a statement without it
+// is reported as database workload in the receiver's own events.
+func TestClientStatementsStartWithIgnoreMarker(t *testing.T) {
+	stop := errors.New("stop after the first statement")
+	tests := []struct {
+		name   string
+		expect func(sqlmock.Sqlmock)
+		call   func(*mySQLClient)
+	}{
+		{name: "checkDBAvailability", call: func(c *mySQLClient) { _ = c.checkDBAvailability() }},
+		{name: "fetchDBVersion", call: func(c *mySQLClient) { _, _ = c.fetchDBVersion() }},
+		{name: "getGlobalStats", call: func(c *mySQLClient) { _, _ = c.getGlobalStats() }},
+		{name: "getInnodbStats", call: func(c *mySQLClient) { _, _ = c.getInnodbStats() }},
+		{name: "getQueryExecutionTime", call: func(c *mySQLClient) { _, _ = c.getQueryExecutionTime() }},
+		{name: "getActiveSessionCount", call: func(c *mySQLClient) { _, _ = c.getActiveSessionCount() }},
+		{name: "getInnodbTransactionStats", call: func(c *mySQLClient) { _, _ = c.getInnodbTransactionStats() }},
+		{name: "getInnodbRedoLogStatsFromLogStatus", call: func(c *mySQLClient) { _, _ = c.getInnodbRedoLogStatsFromLogStatus() }},
+		{name: "getTableStats", call: func(c *mySQLClient) { _, _ = c.getTableStats() }},
+		{name: "getAutoIncrementStats", call: func(c *mySQLClient) { _, _ = c.getAutoIncrementStats() }},
+		{name: "getTableIoWaitsStats", call: func(c *mySQLClient) { _, _ = c.getTableIoWaitsStats() }},
+		{name: "getIndexIoWaitsStats", call: func(c *mySQLClient) { _, _ = c.getIndexIoWaitsStats() }},
+		{name: "getStatementEventsStats", call: func(c *mySQLClient) { _, _ = c.getStatementEventsStats() }},
+		{name: "getTableLockWaitEventStats", call: func(c *mySQLClient) { _, _ = c.getTableLockWaitEventStats() }},
+		{name: "getReplicaStatusStats", call: func(c *mySQLClient) { _, _ = c.getReplicaStatusStats(true) }},
+		{name: "getReplicaStatusStats with SHOW SLAVE STATUS", call: func(c *mySQLClient) { _, _ = c.getReplicaStatusStats(false) }},
+		{name: "getTopQueries", call: func(c *mySQLClient) { _, _ = c.getTopQueries(10, 60, true) }},
+		{name: "getTopQueries without query_sample_text", call: func(c *mySQLClient) { _, _ = c.getTopQueries(10, 60, false) }},
+		{name: "getQuerySamples", call: func(c *mySQLClient) { _, _ = c.getQuerySamples(10, true, true) }},
+		{name: "getTopProcedures", call: func(c *mySQLClient) { _, _ = c.getTopProcedures(10) }},
+		{
+			name: "getProcedureDefinitions",
+			call: func(c *mySQLClient) {
+				_, _ = c.getProcedureDefinitions([]topProcedure{{schemaName: "app", name: "p", objectType: "procedure"}})
+			},
+		},
+		{name: "getProcedureStatements", call: func(c *mySQLClient) { _, _ = c.getProcedureStatements(10) }},
+		{name: "getServerUptime", call: func(c *mySQLClient) { _, _ = c.getServerUptime() }},
+		{
+			name: "explainQuery",
+			call: func(c *mySQLClient) { c.explainQuery("SELECT * FROM t", "SELECT * FROM t", "", "d", zap.NewNop()) },
+		},
+		{
+			name:   "explainQuery with a schema",
+			expect: func(m sqlmock.Sqlmock) { m.ExpectExec("").WillReturnResult(sqlmock.NewResult(0, 0)) },
+			call:   func(c *mySQLClient) { c.explainQuery("SELECT * FROM t", "SELECT * FROM t", "app", "d", zap.NewNop()) },
+		},
+		{
+			name:   "explainQuery in procedure mode",
+			expect: func(m sqlmock.Sqlmock) { m.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1)) },
+			call: func(c *mySQLClient) {
+				c.explainMode = explainModeProcedure
+				c.explainQuery("SELECT * FROM t", "SELECT * FROM t", "app", "d", zap.NewNop())
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sent []string
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+				sent = append(sent, actual)
+				return nil
+			})))
+			require.NoError(t, err)
+			defer db.Close()
+			if tt.expect != nil {
+				tt.expect(mock)
+			}
+			mock.ExpectQuery("").WillReturnError(stop)
+
+			tt.call(newMySQLClientFromDB(db, createDefaultConfig().(*Config)))
+
+			require.NotEmpty(t, sent, "no statement was sent")
+			for _, q := range sent {
+				assert.True(t, strings.HasPrefix(q, ignoreMarker), "statement does not start with %q: %.80q", ignoreMarker, q)
+			}
+		})
+	}
+}
+
+// TestTopQueryTemplatesLeaveOutOwnStatements checks how the top query templates
+// find the receiver's own statements. MySQL drops comments when it builds
+// digest_text, so the marker survives only in query_sample_text.
+func TestTopQueryTemplatesLeaveOutOwnStatements(t *testing.T) {
+	assert.Contains(t, topQueryTemplate, "AND COALESCE(`query_sample_text`, '') NOT LIKE '/* otel-collector-ignore */%'")
+	for name, src := range map[string]string{
+		"topQuery.tmpl":             topQueryTemplate,
+		"topQueryNoSampleText.tmpl": topQueryNoSampleTextTemplate,
+	} {
+		var buf bytes.Buffer
+		tmpl := template.Must(template.New(name).Option("missingkey=error").Parse(src))
+		require.NoError(t, tmpl.Execute(&buf, map[string]any{"topNValue": 10, "lookbackTime": 60}))
+		assert.True(t, strings.HasPrefix(buf.String(), ignoreMarker), "%s must start with the marker", name)
+	}
+}
+
 func TestDBVersionCapabilities(t *testing.T) {
 	tests := []struct {
 		name                        string
