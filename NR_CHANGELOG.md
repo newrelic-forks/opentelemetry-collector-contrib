@@ -5,6 +5,27 @@ including confirmation of which breaking changes from [CHANGELOG.md](./CHANGELOG
 
 <!-- next version -->
 
+## v0.166.1
+
+### 🛑 Breaking changes 🛑
+
+- `receiver/nrpostgresql`: `Validate()` now fails with `ErrDBAuthRequiresTLS` when `db_auth` is set
+  together with `tls.insecure: true`. An IAM token is a credential and must not go over a plaintext
+  connection. RDS already refuses unencrypted IAM logins, so this only moves the failure from connect
+  time to config load. `password` with `tls.insecure: true` is unaffected. Matches the existing
+  `nrmysql` behavior. ([#331](https://github.com/newrelic-forks/opentelemetry-collector-contrib/pull/331))
+
+### 💡 Enhancements 💡
+
+- `receiver/nrmysql`: added three log events for stored procedures and functions, all disabled by
+  default: `db.server.top_procedure`, `db.server.procedure_definition` and
+  `db.server.procedure_statement`. Configure them with the new `top_procedure_collection` block
+  (`max_procedure_sample_count`, `top_procedure_count`, `collection_interval`,
+  `definition_max_length`). `procedure_definition` needs the `SHOW_ROUTINE` privilege (MySQL 8.0.20+)
+  and `mysql.procedure.cpu_time` needs MySQL 8.0.28+. Port of upstream
+  [#53406](https://github.com/open-telemetry/opentelemetry-collector-contrib/pull/53406).
+  ([#334](https://github.com/newrelic-forks/opentelemetry-collector-contrib/pull/334))
+
 ## v0.166.0
 
 Synced with upstream contrib v0.166.0. All `nr` modules now use collector v1.72.0 / v0.166.0.
