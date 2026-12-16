@@ -3340,3 +3340,82 @@ func TestScrapeTopQueryFuncNoDetectedVersion(t *testing.T) {
 	assert.True(t, ok, "mysql.instance.endpoint resource attribute missing")
 	assert.Equal(t, "localhost:3306", endpoint.Str())
 }
+
+// topQueryBatchClient returns the next prepared batch of digest rows on each
+// getTopQueries call, so a test can drive several top-query scrapes.
+type topQueryBatchClient struct {
+	mockClient
+	batches [][]topQuery
+	calls   int
+}
+
+func (c *topQueryBatchClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
+	b := c.batches[c.calls]
+	c.calls++
+	return b, nil
+}
+
+// topQueryCounters scrapes top queries once and returns, per digest, the
+// count_star, examined_rows and returned_rows deltas that were emitted.
+func topQueryCounters(t *testing.T, s *mySQLScraper) map[string][3]int64 {
+	t.Helper()
+	s.lastExecutionTimestamp = time.Time{} // bypass the collection-interval gate
+	logs, err := s.scrapeTopQueryFunc(t.Context())
+	require.NoError(t, err)
+	got := map[string][3]int64{}
+	for i := 0; i < logs.ResourceLogs().Len(); i++ {
+		sl := logs.ResourceLogs().At(i).ScopeLogs()
+		for j := 0; j < sl.Len(); j++ {
+			lrs := sl.At(j).LogRecords()
+			for k := 0; k < lrs.Len(); k++ {
+				a := lrs.At(k).Attributes()
+				d, _ := a.Get("mysql.events_statements_summary_by_digest.digest")
+				c, _ := a.Get("mysql.events_statements_summary_by_digest.count_star")
+				e, _ := a.Get("mysql.events_statements_summary_by_digest.examined_rows")
+				r, _ := a.Get("mysql.events_statements_summary_by_digest.returned_rows")
+				got[d.Str()] = [3]int64{c.Int(), e.Int(), r.Int()}
+			}
+		}
+	}
+	return got
+}
+
+// TestScrapeTopQueriesCounterWindows checks that count_star, examined_rows and
+// returned_rows cover the same interval as the sum_timer_wait delta that
+// selected the row: since the previous scrape, for every fetched digest.
+func TestScrapeTopQueriesCounterWindows(t *testing.T) {
+	row := func(digest string, count, timerNs, examined, sent int64) topQuery {
+		return topQuery{
+			schemaName: "app", digest: digest, digestText: "SELECT * FROM `t` WHERE `id` = ?",
+			countStar: count, sumTimerWaitNs: timerNs, sumRowsExamined: examined, sumRowsSent: sent,
+		}
+	}
+
+	t.Run("first emission reports the executions since the previous scrape", func(t *testing.T) {
+		fake := &topQueryBatchClient{batches: [][]topQuery{
+			{row("a", 10, 1_000_000, 100, 10)},
+			{row("a", 15, 1_500_000, 150, 15)},
+		}}
+		s := newTopQueryScraper(t, &mockClient{})
+		s.sqlclient = fake
+
+		require.Empty(t, topQueryCounters(t, s), "a digest seen for the first time has no delta yet")
+		assert.Equal(t, [3]int64{5, 50, 5}, topQueryCounters(t, s)["a"])
+	})
+
+	t.Run("a digest that re-enters the top N reports only the last interval", func(t *testing.T) {
+		fake := &topQueryBatchClient{batches: [][]topQuery{
+			{row("a", 10, 1_000_000, 100, 10), row("b", 10, 1_000_000, 100, 10)},
+			{row("a", 20, 9_000_000, 200, 20), row("b", 12, 1_100_000, 120, 12)}, // only a is reported (top_query_count=1)
+			{row("a", 21, 9_100_000, 210, 21), row("b", 15, 5_000_000, 150, 15)}, // b takes the top spot
+		}}
+		s := newTopQueryScraper(t, &mockClient{})
+		s.config.TopQueryCollection.TopQueryCount = 1
+		s.sqlclient = fake
+
+		require.Empty(t, topQueryCounters(t, s))
+		assert.Equal(t, map[string][3]int64{"a": {10, 100, 10}}, topQueryCounters(t, s))
+		assert.Equal(t, map[string][3]int64{"b": {3, 30, 3}}, topQueryCounters(t, s),
+			"b's counters must cover the same interval as its sum_timer_wait delta (12 -> 15), not 10 -> 15")
+	})
+}
