@@ -1,5 +1,5 @@
-{{/* Fallback for MySQL <8 / MariaDB. Keep in sync with topQuery.tmpl — differs only in omitting query_sample_text from SELECT and using a 6-column (not 7-column) Scan. */}}
-SELECT
+{{/* Fallback for MySQL <8 / MariaDB. Keep in sync with topQuery.tmpl — differs only in omitting query_sample_text from SELECT and using a 6-column (not 7-column) Scan. */ -}}
+/* otel-collector-ignore */ SELECT
     COALESCE(`schema_name`, ''),
     COALESCE(`digest`, ''),
     COALESCE(`digest_text`, ''),

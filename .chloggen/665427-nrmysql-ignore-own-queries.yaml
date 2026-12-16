@@ -1,0 +1,21 @@
+# One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
+change_type: bug_fix
+
+# The name of the component, or a single word describing the area of concern, (e.g. receiver/filelog)
+component: receiver/nrmysql
+
+# A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
+note: Leave the receiver's own statements out of `db.server.top_query` and `db.server.query_sample`.
+
+# Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
+issues: [665427]
+
+# (Optional) One or more lines of additional information to render under the primary note.
+subtext: |
+  Tracked internally as NR-665427.
+  Every statement the receiver runs now starts with `/* otel-collector-ignore */`,
+  and the top query template also checks `query_sample_text`, because MySQL drops
+  comments from `digest_text`. On MySQL 5.7 and MariaDB, which have no
+  `query_sample_text`, the receiver's statements can still appear in top queries.
+
+change_logs: [user]

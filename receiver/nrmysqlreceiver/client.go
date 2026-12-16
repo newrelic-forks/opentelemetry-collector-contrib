@@ -532,6 +532,19 @@ type procedureDefinition struct {
 
 var _ client = (*mySQLClient)(nil)
 
+// ignoreMarker starts every statement the receiver runs. The query sample and
+// top query templates leave out statements whose text starts with it, so the
+// receiver's own statements are not reported as database workload.
+const ignoreMarker = "/* otel-collector-ignore */ "
+
+// withIgnoreMarker returns query with ignoreMarker in front of it, once.
+func withIgnoreMarker(query string) string {
+	if strings.HasPrefix(query, ignoreMarker) {
+		return query
+	}
+	return ignoreMarker + query
+}
+
 func newMySQLClientFromDB(db *sql.DB, conf *Config) *mySQLClient {
 	return &mySQLClient{
 		client:                         db,
@@ -591,7 +604,7 @@ func (c *mySQLClient) fetchDBVersion() (dbVersion, error) {
 	defer cancel()
 
 	var versionStr string
-	if err := c.client.QueryRowContext(ctx, "SELECT VERSION();").Scan(&versionStr); err != nil {
+	if err := c.client.QueryRowContext(ctx, withIgnoreMarker("SELECT VERSION();")).Scan(&versionStr); err != nil {
 		return dbVersion{}, err
 	}
 	return parseDBVersion(versionStr)
@@ -663,7 +676,7 @@ func (c *mySQLClient) getQueryExecutionTime() (float64, error) {
 		"FROM performance_schema.events_statements_summary_by_digest"
 
 	var executionTime float64
-	err := c.client.QueryRow(q).Scan(&executionTime)
+	err := c.client.QueryRow(withIgnoreMarker(q)).Scan(&executionTime)
 	return executionTime, err
 }
 
@@ -679,7 +692,7 @@ func (c *mySQLClient) getActiveSessionCount() (int64, error) {
 		"AND COALESCE(PROCESSLIST_INFO, '') NOT LIKE '/* otel-collector-ignore */%'"
 
 	var activeSessionCount int64
-	err := c.client.QueryRow(q).Scan(&activeSessionCount)
+	err := c.client.QueryRow(withIgnoreMarker(q)).Scan(&activeSessionCount)
 	return activeSessionCount, err
 }
 
@@ -691,7 +704,7 @@ func (c *mySQLClient) getInnodbTransactionStats() (innodbTransactionStats, error
 		"COALESCE(MAX(TIMESTAMPDIFF(SECOND, trx_started, NOW())), 0) " +
 		"FROM information_schema.innodb_trx"
 	var stats innodbTransactionStats
-	err := c.client.QueryRow(q).Scan(
+	err := c.client.QueryRow(withIgnoreMarker(q)).Scan(
 		&stats.historyListLength,
 		&stats.activeTransactions,
 		&stats.maxActiveTransactionDuration,
@@ -708,7 +721,7 @@ func (c *mySQLClient) getInnodbRedoLogStatsFromLogStatus() (innodbRedoLogStats, 
 		"CAST(JSON_UNQUOTE(JSON_EXTRACT(STORAGE_ENGINES, '$.InnoDB.LSN_checkpoint')) AS SIGNED) " +
 		"FROM performance_schema.log_status"
 	var currentLSN, checkpointLSN sql.NullInt64
-	if err := c.client.QueryRow(q).Scan(&currentLSN, &checkpointLSN); err != nil {
+	if err := c.client.QueryRow(withIgnoreMarker(q)).Scan(&currentLSN, &checkpointLSN); err != nil {
 		return innodbRedoLogStats{}, err
 	}
 	if !currentLSN.Valid {
@@ -733,7 +746,7 @@ func (c *mySQLClient) getTableStats() ([]tableStats, error) {
 		"COALESCE(INDEX_LENGTH, 0) as  INDEX_LENGTH " +
 		"FROM information_schema.TABLES " +
 		"WHERE TABLE_SCHEMA NOT in ('information_schema', 'sys');"
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -802,7 +815,7 @@ func (c *mySQLClient) getAutoIncrementStats() ([]autoIncrementStats, error) {
 		"AND t.AUTO_INCREMENT IS NOT NULL " +
 		"AND c.DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') " +
 		"AND c.TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys');"
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -831,7 +844,7 @@ func (c *mySQLClient) getTableIoWaitsStats() ([]tableIoWaitsStats, error) {
 		"FLOOR(SUM_TIMER_DELETE/1000), FLOOR(SUM_TIMER_FETCH/1000), FLOOR(SUM_TIMER_INSERT/1000), FLOOR(SUM_TIMER_UPDATE/1000) " +
 		"FROM performance_schema.table_io_waits_summary_by_table " +
 		"WHERE OBJECT_SCHEMA NOT IN ('mysql', 'performance_schema');"
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +880,7 @@ const indexIoWaitsQuery = "SELECT OBJECT_SCHEMA, OBJECT_NAME, ifnull(INDEX_NAME,
 
 // getIndexIoWaitsStats queries the db for index_io_waits metrics.
 func (c *mySQLClient) getIndexIoWaitsStats() ([]indexIoWaitsStats, error) {
-	rows, err := c.client.Query(indexIoWaitsQuery)
+	rows, err := c.client.Query(withIgnoreMarker(indexIoWaitsQuery))
 	if err != nil {
 		return nil, err
 	}
@@ -906,7 +919,7 @@ func (c *mySQLClient) getStatementEventsStats() ([]statementEventStats, error) {
 		int64(c.statementEventsTimeLimit.Seconds()),
 		c.statementEventsLimit)
 
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -943,7 +956,7 @@ func (c *mySQLClient) getTableLockWaitEventStats() ([]tableLockWaitEventStats, e
 		"FROM performance_schema.table_lock_waits_summary_by_table " +
 		"WHERE OBJECT_SCHEMA NOT IN ('mysql', 'performance_schema', 'information_schema')"
 
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -976,7 +989,7 @@ func (c *mySQLClient) getReplicaStatusStats(supportsReplicaStatus bool) ([]repli
 		query = "SHOW SLAVE STATUS"
 	}
 
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -1251,7 +1264,7 @@ func (c *mySQLClient) getTopQueries(topNValue, lookbackTime uint64, supportsSamp
 		return nil, fmt.Errorf("failed to execute template: %w", tmplErr)
 	}
 
-	rows, err := c.client.Query(buf.String())
+	rows, err := c.client.Query(withIgnoreMarker(buf.String()))
 	if err != nil {
 		return nil, err
 	}
@@ -1314,7 +1327,7 @@ func (c *mySQLClient) getTopProcedures(limit uint64) ([]topProcedure, error) {
 		return nil, fmt.Errorf("failed to execute template: %w", err)
 	}
 
-	rows, err := c.client.Query(buf.String())
+	rows, err := c.client.Query(withIgnoreMarker(buf.String()))
 	if err != nil {
 		return nil, err
 	}
@@ -1366,7 +1379,7 @@ func (c *mySQLClient) getProcedureDefinitions(routines []topProcedure) ([]proced
 	}
 	q.WriteString(")")
 
-	rows, err := c.client.Query(q.String(), args...)
+	rows, err := c.client.Query(withIgnoreMarker(q.String()), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1398,7 +1411,7 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 		return nil, fmt.Errorf("failed to execute template: %w", err)
 	}
 
-	rows, err := c.client.Query(buf.String())
+	rows, err := c.client.Query(withIgnoreMarker(buf.String()))
 	if err != nil {
 		return nil, err
 	}
@@ -1530,7 +1543,7 @@ func (c *mySQLClient) explainQuery(digestText, sampleStatement, schema, digest s
 		// Statement passed as a bind parameter (not concatenated) — the only
 		// dynamic concatenation happens inside the definer procedure, guarded by
 		// PREPARE's single-statement boundary.
-		rows, qErr := conn.QueryContext(ctx, fmt.Sprintf("CALL `%s`.explain_statement(?)", escapedSchema), stmt)
+		rows, qErr := conn.QueryContext(ctx, withIgnoreMarker(fmt.Sprintf("CALL `%s`.explain_statement(?)", escapedSchema)), stmt)
 		if qErr != nil {
 			logger.Warn("unable to execute explain via definer procedure", zap.String("digest", digest), zap.Error(qErr))
 			return ""
@@ -1566,7 +1579,7 @@ func (c *mySQLClient) explainQuery(digestText, sampleStatement, schema, digest s
 	}
 
 	var plan string
-	if err = conn.QueryRowContext(ctx, "EXPLAIN FORMAT=json "+stmt).Scan(&plan); err != nil {
+	if err = conn.QueryRowContext(ctx, withIgnoreMarker("EXPLAIN FORMAT=json "+stmt)).Scan(&plan); err != nil {
 		logger.Warn("unable to execute explain statement", zap.String("digest", digest), zap.Error(err))
 		return ""
 	}
@@ -1591,7 +1604,7 @@ func (c *mySQLClient) explainProcedureAvailable(ctx context.Context, conn *sql.C
 
 	var found int
 	err := conn.QueryRowContext(ctx,
-		"SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = 'explain_statement' AND ROUTINE_TYPE = 'PROCEDURE' LIMIT 1",
+		withIgnoreMarker("SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = 'explain_statement' AND ROUTINE_TYPE = 'PROCEDURE' LIMIT 1"),
 		schema).Scan(&found)
 
 	// Only cache a definitive result (found, or genuinely absent per
@@ -1665,7 +1678,7 @@ func stripLeadingSQLComments(query string) string {
 }
 
 func query(c mySQLClient, query string) (map[string]string, error) {
-	rows, err := c.client.Query(query)
+	rows, err := c.client.Query(withIgnoreMarker(query))
 	if err != nil {
 		return nil, err
 	}
@@ -1706,7 +1719,7 @@ func (c *mySQLClient) getProcedureStatements(limit uint64) ([]procedureStatement
 		return nil, fmt.Errorf("failed to execute template: %w", err)
 	}
 
-	rows, err := c.client.Query(buf.String())
+	rows, err := c.client.Query(withIgnoreMarker(buf.String()))
 	if err != nil {
 		return nil, err
 	}
