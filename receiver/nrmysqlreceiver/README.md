@@ -243,6 +243,8 @@ events:
 
   Without it `ROUTINE_DEFINITION` is `NULL` (with only `EXECUTE`) or the routine is hidden (with no
   routine privilege). The receiver then emits no body and logs one warning. `EXECUTE` is not enough.
+  MariaDB has no `SHOW_ROUTINE` privilege, so there the body is only reported for routines the
+  monitoring user owns.
 - **CPU time:** `mysql.procedure.cpu_time` stays `0` unless the `events_statements_cpu` consumer is
   enabled (it is off by default and resets to off on every server restart):
 
