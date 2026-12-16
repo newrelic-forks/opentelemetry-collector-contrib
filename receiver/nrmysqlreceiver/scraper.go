@@ -1162,7 +1162,7 @@ func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererro
 
 		sumTimerWaitVal := float64(sumTimerWaitNsDiff[i]) / 1_000_000_000.0 // nanoseconds to seconds
 
-		cached, countStarVal := m.cacheAndDiff(q.schemaName, q.digest, "count_star", q.countStar)
+		cached, countStarVal := m.cacheAndDiff(q.schemaName, q.digest, "count_star", safeInt64(q.countStar))
 		if !cached {
 			countStarVal = 0
 		}
@@ -1241,9 +1241,15 @@ func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererro
 func (m *mySQLScraper) scrapeQuerySamples(_ context.Context, now pcommon.Timestamp, errs *scrapererror.ScrapeErrors) {
 	samples, err := m.sqlclient.getQuerySamples(m.config.QuerySampleCollection.MaxRowsPerQuery, m.detectedVersion.supportsProcesslist(), m.detectedVersion.supportsDataLockWaits())
 	if err != nil {
+		// Per-row scan failures are returned alongside the samples that did
+		// scan cleanly. Record/log the error, but only bail out when nothing
+		// was recovered -- otherwise we'd drop a batch that is mostly
+		// healthy.
 		m.logger.Error("Failed to fetch query samples", zap.Error(err))
 		errs.AddPartial(1, err)
-		return
+		if len(samples) == 0 {
+			return
+		}
 	}
 
 	droppedSamples := 0

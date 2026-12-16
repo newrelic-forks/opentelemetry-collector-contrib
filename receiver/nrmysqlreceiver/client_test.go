@@ -1125,9 +1125,11 @@ func TestGetQuerySamplesTimerStartOverflow(t *testing.T) {
 	postFloorNs := int64(overflowPs / 1000)
 
 	sharedQuerySampleOverflowDriver.rows = [][]driver.Value{
-		{int64(1), int64(42), "user", "host", int64(0), "db", "Query", "executing",
+		{
+			int64(1), int64(42), "user", "host", int64(0), "db", "Query", "executing",
 			"SELECT 1", "SELECT 1", "abc", int64(99), "running", "CPU", "CPU",
-			float64(0), float64(0.001), "", "", postFloorNs, ""},
+			float64(0), float64(0.001), "", "", postFloorNs, "",
+		},
 	}
 	db, err := sql.Open(driverName, "")
 	require.NoError(t, err)
@@ -1151,13 +1153,17 @@ func TestGetQuerySamplesBadRowIsolation(t *testing.T) {
 
 	sharedQuerySampleBadRowDriver.rows = [][]driver.Value{
 		// Row 1: session_id is "not_a_number" — will fail to scan into int64.
-		{[]byte("not_a_number"), int64(1), "user", "host", int64(0), "db", "Query", "executing",
+		{
+			[]byte("not_a_number"), int64(1), "user", "host", int64(0), "db", "Query", "executing",
 			"SELECT 1", "SELECT 1", "abc", int64(1), "running", "CPU", "CPU",
-			float64(0), float64(0), "", "", int64(0), ""},
+			float64(0), float64(0), "", "", int64(0), "",
+		},
 		// Row 2: fully valid — must still be returned.
-		{int64(7), int64(99), "user2", "host2", int64(0), "db2", "Query", "executing",
+		{
+			int64(7), int64(99), "user2", "host2", int64(0), "db2", "Query", "executing",
 			"SELECT 2", "SELECT 2", "def", int64(2), "running", "CPU", "CPU",
-			float64(0), float64(0), "", "", int64(555), ""},
+			float64(0), float64(0), "", "", int64(555), "",
+		},
 	}
 	db, err := sql.Open(driverName, "")
 	require.NoError(t, err)
@@ -1165,7 +1171,10 @@ func TestGetQuerySamplesBadRowIsolation(t *testing.T) {
 
 	c := &mySQLClient{client: db}
 	samples, err := c.getQuerySamples(10, false, false)
-	require.NoError(t, err, "a bad row must not abort the whole batch")
+	// The bad row is surfaced as a joined error so a schema/driver mismatch
+	// that silently hits every row can't vanish into "no samples", but the
+	// good row must still come back.
+	require.Error(t, err, "bad row must surface a scan error")
 	require.Len(t, samples, 1, "good row must still be returned when first row is bad")
 	assert.Equal(t, int64(7), samples[0].sessionID)
 	assert.Equal(t, int64(555), samples[0].statementTimerStart)
@@ -1194,6 +1203,7 @@ func (*querySampleOverflowStmt) NumInput() int { return -1 }
 func (*querySampleOverflowStmt) Exec(_ []driver.Value) (driver.Result, error) {
 	return nil, io.ErrUnexpectedEOF
 }
+
 func (s *querySampleOverflowStmt) Query(_ []driver.Value) (driver.Rows, error) {
 	return &querySampleOverflowRows{data: s.rows}, nil
 }
@@ -1245,6 +1255,7 @@ func (*querySampleBadRowStmt) NumInput() int { return -1 }
 func (*querySampleBadRowStmt) Exec(_ []driver.Value) (driver.Result, error) {
 	return nil, io.ErrUnexpectedEOF
 }
+
 func (s *querySampleBadRowStmt) Query(_ []driver.Value) (driver.Rows, error) {
 	return &querySampleBadRowRows{data: s.rows}, nil
 }

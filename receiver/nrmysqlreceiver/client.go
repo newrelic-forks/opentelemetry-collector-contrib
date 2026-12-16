@@ -446,7 +446,7 @@ type topQuery struct {
 	schemaName      string
 	digest          string
 	digestText      string
-	countStar       int64
+	countStar       uint64
 	sumTimerWaitNs  int64
 	querySampleText string
 	// sumRowsExamined and sumRowsSent are raw cumulative counters from
@@ -1254,6 +1254,11 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 	}
 
 	var samples []querySample
+	// scanErrs collects per-row scan failures so a single malformed row does
+	// not abort the whole batch (NR-665151). We return them joined alongside
+	// the partial result, letting the caller log/surface the mismatch without
+	// discarding the samples that did scan cleanly.
+	var scanErrs []error
 	for rows.Next() {
 		var s querySample
 		dest := make([]any, 0, len(cols))
@@ -1308,7 +1313,11 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 			}
 		}
 		if err := rows.Scan(dest...); err != nil {
-			// Skip the bad row rather than aborting the whole batch (NR-665151).
+			// Skip the bad row rather than aborting the whole batch
+			// (NR-665151), but record the error so a schema/driver mismatch
+			// that fails every row does not leave the caller with "no
+			// samples" and nothing in the logs.
+			scanErrs = append(scanErrs, fmt.Errorf("scan query sample row: %w", err))
 			continue
 		}
 
@@ -1318,10 +1327,10 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return samples, errors.Join(append(scanErrs, err)...)
 	}
 
-	return samples, nil
+	return samples, errors.Join(scanErrs...)
 }
 
 // splitClientHostPort splits a "host:port" (or "[::1]:port") address, as

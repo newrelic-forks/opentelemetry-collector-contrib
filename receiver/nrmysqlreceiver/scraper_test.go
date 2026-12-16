@@ -2188,7 +2188,7 @@ func (c *mockClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
 		q.schemaName = text[0]
 		q.digest = text[1]
 		q.digestText = text[2]
-		q.countStar, _ = parseInt(text[3])
+		q.countStar, _ = parseUint(text[3])
 		q.sumTimerWaitNs, _ = parseInt(text[4])
 		// 5-column fixtures (MySQL <8 / MariaDB fallback) omit querySampleText.
 		if len(text) > 5 {
