@@ -948,6 +948,14 @@ func TestDBVersionHelperMethods(t *testing.T) {
 	})
 }
 
+// TestQuerySampleTemplateSkipsFinishedStatements guards against reporting a
+// thread's last statement after it ended. events_statements_current keeps that
+// statement, so idle replication workers were reported as running "BEGIN" on
+// every scrape.
+func TestQuerySampleTemplateSkipsFinishedStatements(t *testing.T) {
+	assert.Contains(t, querySampleTemplate, "AND (statement.thread_id IS NULL OR statement.end_event_id IS NULL)")
+}
+
 func TestSplitClientHostPort(t *testing.T) {
 	tests := []struct {
 		name         string
