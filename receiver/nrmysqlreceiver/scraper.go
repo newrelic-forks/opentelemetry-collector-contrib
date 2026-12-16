@@ -322,9 +322,11 @@ func (m *mySQLScraper) scrapeTopProcedureFunc(_ context.Context) (plog.Logs, err
 }
 
 func (m *mySQLScraper) scrapeTopProcedures(now pcommon.Timestamp, errs *scrapererror.ScrapeErrors) {
+	// Set before the query so a persistently failing query is still throttled to the collection interval.
+	m.lastExecutionTimestamp = now.AsTime()
+
 	procedures, err := m.sqlclient.getTopProcedures(m.config.TopProcedureCollection.MaxProcedureSampleCount)
 	if err != nil {
-		m.logger.Error("Failed to fetch top procedures", zap.Error(err))
 		errs.AddPartial(1, err)
 		return
 	}
@@ -362,8 +364,6 @@ func (m *mySQLScraper) scrapeTopProcedures(now pcommon.Timestamp, errs *scrapere
 	if uint64(len(candidates)) > m.config.TopProcedureCollection.TopProcedureCount {
 		candidates = candidates[:m.config.TopProcedureCollection.TopProcedureCount]
 	}
-
-	m.lastExecutionTimestamp = now.AsTime()
 
 	const nanosPerSecond = 1_000_000_000.0
 	var reported []topProcedure
@@ -423,7 +423,6 @@ const maxProcedureStatementRows = 10000
 func (m *mySQLScraper) scrapeProcedureStatements(now pcommon.Timestamp, reported []topProcedure, errs *scrapererror.ScrapeErrors) {
 	stmts, err := m.sqlclient.getProcedureStatements(maxProcedureStatementRows)
 	if err != nil {
-		m.logger.Error("Failed to fetch procedure statements", zap.Error(err))
 		errs.AddPartial(1, err)
 		return
 	}
@@ -534,7 +533,6 @@ func (m *mySQLScraper) serverRestarted() bool {
 func (m *mySQLScraper) scrapeProcedureDefinitions(now pcommon.Timestamp, reported []topProcedure, errs *scrapererror.ScrapeErrors) {
 	defs, err := m.sqlclient.getProcedureDefinitions(reported)
 	if err != nil {
-		m.logger.Error("Failed to fetch procedure definitions", zap.Error(err))
 		errs.AddPartial(1, err)
 		return
 	}

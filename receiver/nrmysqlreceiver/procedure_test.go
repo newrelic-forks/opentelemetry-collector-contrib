@@ -18,6 +18,7 @@ import (
 const topProcedureEvent = "db.server.top_procedure"
 
 func (c *mockClient) getTopProcedures(uint64) ([]topProcedure, error) {
+	c.topProcedureCalls++
 	return c.topProcedures, c.topProceduresErr
 }
 
@@ -134,6 +135,18 @@ func TestScrapeTopProceduresQueryError(t *testing.T) {
 	s := newTopProcedureScraper(t, &mockClient{topProceduresErr: errors.New("denied")})
 	_, err := s.scrapeTopProcedureFunc(t.Context())
 	require.Error(t, err)
+}
+
+// A query that keeps failing (for example a permission error) must still honor the collection interval.
+func TestScrapeTopProceduresQueryErrorIsThrottled(t *testing.T) {
+	mc := &mockClient{topProceduresErr: errors.New("denied")}
+	s := newTopProcedureScraper(t, mc)
+	s.config.TopProcedureCollection.CollectionInterval = time.Hour
+
+	for range 3 {
+		_, _ = s.scrapeTopProcedureFunc(t.Context())
+	}
+	assert.Equal(t, 1, mc.topProcedureCalls)
 }
 
 func TestConfigValidate_TopProcedureCollection(t *testing.T) {
