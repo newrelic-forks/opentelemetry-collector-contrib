@@ -188,6 +188,12 @@ WHERE
     thread.processlist_state IS NOT NULL
     AND thread.processlist_command NOT IN ('Sleep', 'Daemon')
     AND thread.processlist_id != CONNECTION_ID()
+    -- events_statements_current keeps a thread's last statement after it ends,
+    -- so only report the statement while it runs. Otherwise idle replication
+    -- workers ("BEGIN") and internal heartbeat threads are reported as running
+    -- on every scrape. A thread with no statement row is still reported from
+    -- PROCESSLIST_INFO.
+    AND (statement.thread_id IS NULL OR statement.end_event_id IS NULL)
     AND (wait.EVENT_NAME != 'idle' OR wait.EVENT_NAME IS NULL)
     AND (wait.operation != 'idle' OR wait.operation IS NULL)
     -- events_waits_current can have multiple rows per thread, thus we use EVENT_ID to identify the row we want to use.
