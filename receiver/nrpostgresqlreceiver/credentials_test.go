@@ -135,26 +135,35 @@ func TestConfigValidate_DBAuthWithoutPasswordIsValid(t *testing.T) {
 	require.NoError(t, cfg.Validate(), "a db_auth block satisfies the credential requirement without a password")
 }
 
-func TestConfigValidate_DBAuthRequiresTLS(t *testing.T) {
-	cfg := createDefaultConfig().(*Config)
-	cfg.AddrConfig.Endpoint = "localhost:5432"
-	cfg.Username = "u"
-	cfg.DBAuth = configdbauth.ID(component.MustNewID("aws_iam_dbauth"))
-	cfg.ClientConfig.Insecure = true
+func TestConfigValidate_InsecureTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dbAuth  bool
+		wantErr string
+	}{
+		{name: "db_auth with tls.insecure is rejected", dbAuth: true, wantErr: ErrDBAuthRequiresTLS},
+		{name: "password with tls.insecure is valid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.AddrConfig.Endpoint = "localhost:5432"
+			cfg.Username = "u"
+			cfg.ClientConfig.Insecure = true
+			if tc.dbAuth {
+				cfg.DBAuth = configdbauth.ID(component.MustNewID("aws_iam_dbauth"))
+			} else {
+				cfg.Password = "static"
+			}
 
-	err := cfg.Validate()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), ErrDBAuthRequiresTLS)
-}
-
-func TestConfigValidate_PasswordWithInsecureTLSIsValid(t *testing.T) {
-	cfg := createDefaultConfig().(*Config)
-	cfg.AddrConfig.Endpoint = "localhost:5432"
-	cfg.Username = "u"
-	cfg.Password = "static"
-	cfg.ClientConfig.Insecure = true
-
-	require.NoError(t, cfg.Validate(), "tls.insecure is still allowed with a static password")
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 // fakeCredExtension is a minimal credentials-provider extension for tests: it
@@ -176,6 +185,13 @@ func credExtMap() map[component.ID]component.Component {
 		component.MustNewID("aws_iam_dbauth"): fakeCredExtension{secret: "fake-token"},
 	}
 }
+
+type extHost struct {
+	component.Host
+	exts map[component.ID]component.Component
+}
+
+func (h extHost) GetExtensions() map[component.ID]component.Component { return h.exts }
 
 func TestResolveCredentialProvider_ResolvesFromHostExtension(t *testing.T) {
 	// The configured provider ID matches a declared extension in the host map, and
@@ -344,13 +360,6 @@ func TestConfigUnmarshal_DBAuthNamedInstance(t *testing.T) {
 	require.NotNil(t, provider)
 }
 
-type extHost struct {
-	component.Host
-	exts map[component.ID]component.Component
-}
-
-func (h extHost) GetExtensions() map[component.ID]component.Component { return h.exts }
-
 func TestStart_WarnsWhenDBAuthSkipsCertVerification(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -379,7 +388,7 @@ func TestStart_WarnsWhenDBAuthSkipsCertVerification(t *testing.T) {
 			require.NoError(t, err)
 
 			require.NoError(t, scraper.start(t.Context(), extHost{Host: componenttest.NewNopHost(), exts: credExtMap()}))
-			assert.Equal(t, tc.wantWarn, logs.Len())
+			assert.Equal(t, tc.wantWarn, logs.FilterMessageSnippet("db_auth is configured with tls.insecure_skip_verify").Len())
 		})
 	}
 }

@@ -119,8 +119,8 @@ func (cfg *Config) Validate() error {
 	// are mutually exclusive. A username alongside a db_auth block is expected —
 	// the provider may use it as a mint input. When a db_auth block is configured,
 	// the password is supplied by the provider, so the top-level password is not
-	// required. A db_auth credential (for example an AWS IAM token) must not be
-	// sent over an unencrypted connection, so db_auth also requires TLS.
+	// required. db_auth also requires TLS so the provider credential is never
+	// sent over an unencrypted connection.
 	dbAuthConfigured := !cfg.DBAuth.IsEmpty()
 	switch {
 	case dbAuthConfigured && cfg.Password != "":
