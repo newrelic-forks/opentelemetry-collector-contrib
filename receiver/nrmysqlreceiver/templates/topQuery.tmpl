@@ -1,4 +1,4 @@
-SELECT
+/* otel-collector-ignore */ SELECT
     COALESCE(`schema_name`, ''),
     COALESCE(`digest`, ''),
     COALESCE(`digest_text`, ''),
@@ -11,5 +11,9 @@ FROM performance_schema.events_statements_summary_by_digest
 WHERE `last_seen` >= NOW() - INTERVAL {{ .lookbackTime }} second
     AND ((`digest_text` NOT LIKE 'EXPLAIN %' AND `digest_text` NOT LIKE '/* otel-collector-ignore */%')
         OR `digest_text` IS NULL)
+    -- digest_text never starts with a comment (MySQL drops comments when it
+    -- normalizes a statement), so the receiver's own statements are found by
+    -- the marker that query_sample_text keeps.
+    AND COALESCE(`query_sample_text`, '') NOT LIKE '/* otel-collector-ignore */%'
 ORDER BY `count_star` DESC
 LIMIT {{ .topNValue }}
