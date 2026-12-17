@@ -2797,6 +2797,23 @@ func (m *mockClient) getBlocksReadByTable(ctx context.Context, database string) 
 	return args.Get(0).(map[tableIdentifier]tableIOStats), args.Error(1)
 }
 
+func (m *mockClient) getTableMetadata(ctx context.Context, limit, maxColumns int64, timeout time.Duration) ([]tableMetadataRow, error) {
+	args := m.Called(ctx, limit, maxColumns, timeout)
+	rows, _ := args.Get(0).([]tableMetadataRow)
+	return rows, args.Error(1)
+}
+
+func (m *mockClient) getViewMetadata(ctx context.Context, limit int64, timeout time.Duration) ([]tableMetadataRow, error) {
+	args := m.Called(ctx, limit, timeout)
+	rows, _ := args.Get(0).([]tableMetadataRow)
+	return rows, args.Error(1)
+}
+
+func (m *mockClient) getServerVersionNum(ctx context.Context) (int, error) {
+	args := m.Called(ctx)
+	return args.Int(0), args.Error(1)
+}
+
 func (m *mockClient) getTableCount(ctx context.Context) (int64, error) {
 	args := m.Called(ctx)
 	return args.Get(0).(int64), args.Error(1)

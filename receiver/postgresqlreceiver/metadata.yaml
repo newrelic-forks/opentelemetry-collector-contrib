@@ -241,6 +241,9 @@ attributes:
   postgresql.rows:
     description: Total number of rows retrieved or affected by the statement, reported in delta value.
     type: int
+  postgresql.schema.owner:
+    description: The name of the role that owns the table's schema.
+    type: string
   postgresql.shared_blks_dirtied:
     description: Total number of shared blocks dirtied by the statement, reported in delta value.
     type: int
@@ -256,6 +259,25 @@ attributes:
   postgresql.state:
     description: Current overall state of this backend
     type: string
+  # Table and view metadata
+  postgresql.table.columns:
+    description: The columns of the table or view, each with name, data type, nullability, and default. Defaults apply to tables only.
+    type: slice
+  postgresql.table.foreign_keys:
+    description: The foreign keys of the table, each with its name and definition.
+    type: slice
+  postgresql.table.id:
+    description: The object identifier of the table or view.
+    type: int
+  postgresql.table.indexes:
+    description: The indexes of the table, each with its name, definition, and state flags.
+    type: slice
+  postgresql.table.owner:
+    description: The name of the role that owns the table.
+    type: string
+  postgresql.table.toast_table:
+    description: The name of the table's overflow storage table, if one exists.
+    type: string
   postgresql.temp_blks_read:
     description: Total number of temp blocks read by the statement, reported in delta value.
     type: int
@@ -270,6 +292,9 @@ attributes:
     type: double
   postgresql.userid:
     description: OID of the role that executed the statement. Stays set even after the role is dropped.
+    type: string
+  postgresql.view.definition:
+    description: The view's defining SELECT statement.
     type: string
   postgresql.wait_event:
     description: Wait event name if backend is currently waiting, otherwise NULL.
@@ -352,6 +377,22 @@ events:
       - postgresql.blocking.lock.type
       - postgresql.blocking.lock.relation
       - postgresql.blocking.transaction.start_time
+
+  db.server.table_metadata:
+    enabled: false
+    description: Structural inventory of a table, including its columns, indexes, and foreign keys. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.collection.name
+      - db.namespace
+      - db.system.name
+      - postgresql.schema.owner
+      - postgresql.table.columns
+      - postgresql.table.foreign_keys
+      - postgresql.table.id
+      - postgresql.table.indexes
+      - postgresql.table.owner
+      - postgresql.table.toast_table
+
   db.server.top_query:
     enabled: false
     description: top query
@@ -373,6 +414,17 @@ events:
       - postgresql.total_exec_time
       - postgresql.total_plan_time
       - postgresql.query_plan
+
+  db.server.view_metadata:
+    enabled: false
+    description: Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.collection.name
+      - db.namespace
+      - db.system.name
+      - postgresql.table.columns
+      - postgresql.table.id
+      - postgresql.view.definition
 
 metrics:
   postgresql.backends:

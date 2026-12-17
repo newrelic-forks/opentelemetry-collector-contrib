@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/scraper/scrapererror"
 	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"go.uber.org/multierr"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/priorityqueue"
@@ -82,6 +83,13 @@ type postgreSQLScraper struct {
 	serverEndpoint         serverEndpoint
 	lastExecutionTimestamp time.Time
 	dbVersion              string
+	// now is injectable so interval gating can be tested without the wall clock.
+	now func() time.Time
+	// tableGate and viewGate decide when each metadata event runs.
+	tableGate, viewGate *metadataGate
+	// serverVersionNum is read once and cached for the process lifetime, so a
+	// server upgrade is picked up on restart.
+	serverVersionNum int
 	// backendGrouping follows the attributes enabled on postgresql.backends.
 	backendGrouping backendGrouping
 }
@@ -157,6 +165,7 @@ func newPostgreSQLScraper(
 		serviceInstanceID:  serviceInstanceID,
 		serverEndpoint:     endpoint,
 		useOTelSemconv:     useOTelSemconv,
+		now:                time.Now,
 		backendGrouping:    backendGroupingFor(mbConfig.Metrics.PostgresqlBackends.EnabledAttributes),
 	}, nil
 }
@@ -383,6 +392,256 @@ func (p *postgreSQLScraper) isCollectionDue(collectionTime time.Time, interval t
 		"last collection time: " + p.lastExecutionTimestamp.String() + ", current collection time: " + collectionTime.String() +
 		", collection interval: " + interval.String())
 	return false
+}
+
+// tableMetadataMinVersion is PostgreSQL 12, the oldest release the table metadata
+// query has been verified on. Older servers are skipped rather than queried.
+const tableMetadataMinVersion = 120000
+
+// defaultManagedDatabaseExcludes are service-owned databases that the metadata events
+// skip only when both databases and exclude_databases are empty. A user-set
+// exclude_databases replaces this list; it is not added to it.
+var defaultManagedDatabaseExcludes = []string{"alloydbadmin", "alloydbmetadata", "azure_maintenance", "cloudsqladmin", "rdsadmin"}
+
+// errMetadataRowScan marks failures to scan individual rows. The rows that did scan
+// are still emitted and the database is not retried before the next full run.
+var errMetadataRowScan = errors.New("scan metadata row")
+
+// trimToCap drops the extra row fetched to detect truncation and reports whether it
+// was present.
+func trimToCap[T any](rows []T, limit int) ([]T, bool) {
+	if len(rows) > limit {
+		return rows[:limit], true
+	}
+	return rows, false
+}
+
+// scrapeTableMetadata collects db.server.table_metadata for every selected database.
+func (p *postgreSQLScraper) scrapeTableMetadata(ctx context.Context, cfg TableMetadataCollection) (plog.Logs, error) {
+	if p.tableGate == nil {
+		p.tableGate = newMetadataGate(cfg.CollectionInterval, p.now)
+	}
+	var errs errsMux
+	p.forEachMetadataDatabase(ctx, p.tableGate, "table metadata", &errs, func(ctx context.Context, dbClient client, database string, timestamp pcommon.Timestamp) error {
+		if p.serverVersionNum == 0 {
+			versionCtx, cancel := context.WithTimeout(ctx, cfg.QueryTimeout)
+			version, err := dbClient.getServerVersionNum(versionCtx)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("read server version: %w", err)
+			}
+			p.serverVersionNum = version
+		}
+		if p.serverVersionNum < tableMetadataMinVersion {
+			p.logger.Warn("Skipping table metadata: the server is older than the supported minimum",
+				zap.String("database", database),
+				zap.Int("server_version_num", p.serverVersionNum), zap.Int("minimum_server_version_num", tableMetadataMinVersion))
+			return nil
+		}
+		return p.collectTableMetadata(ctx, dbClient, database, cfg, timestamp)
+	})
+	rb := p.setupLogsResourceBuilder(p.lb.NewResourceBuilder())
+	return p.lb.Emit(metadata.WithLogsResource(rb.Emit())), errs.combine()
+}
+
+func (p *postgreSQLScraper) collectTableMetadata(ctx context.Context, dbClient client, database string, cfg TableMetadataCollection, timestamp pcommon.Timestamp) error {
+	limit := int(clampUintToInt64(cfg.MaxTables))
+	rows, queryErr := dbClient.getTableMetadata(ctx, int64(limit)+1, clampUintToInt64(cfg.MaxColumns), cfg.QueryTimeout)
+	if queryErr != nil && !errors.Is(queryErr, errMetadataRowScan) {
+		return queryErr
+	}
+	rows, truncated := trimToCap(rows, limit)
+	if truncated {
+		p.logger.Warn("Table metadata truncated at the per-database cap",
+			zap.String("database", database), zap.Uint("cap", cfg.MaxTables))
+	}
+
+	var parseErrs error
+	for i := range rows {
+		row := &rows[i]
+		columns, err := parseTableMetadataColumns(row.columns)
+		if err != nil {
+			parseErrs = multierr.Append(parseErrs, fmt.Errorf("parse columns of table %s.%s: %w", row.schemaName, row.tableName, err))
+			continue
+		}
+		indexes, err := parseTableMetadataIndexes(row.indexes)
+		if err != nil {
+			parseErrs = multierr.Append(parseErrs, fmt.Errorf("parse indexes of table %s.%s: %w", row.schemaName, row.tableName, err))
+			continue
+		}
+		foreignKeys, err := parseTableMetadataForeignKeys(row.foreignKeys)
+		if err != nil {
+			parseErrs = multierr.Append(parseErrs, fmt.Errorf("parse foreign keys of table %s.%s: %w", row.schemaName, row.tableName, err))
+			continue
+		}
+
+		p.lb.RecordDbServerTableMetadataEvent(
+			ctx,
+			timestamp,
+			row.tableName,
+			formatNamespace(database, row.schemaName),
+			metadata.AttributeDbSystemNamePostgresql,
+			row.schemaOwner,
+			columns,
+			foreignKeys,
+			row.tableID,
+			indexes,
+			row.tableOwner,
+			row.toastTable,
+		)
+	}
+
+	// Parse failures are about the data, not the connection: report them but do not retry.
+	return multierr.Combine(queryErr, wrapRowScan(parseErrs))
+}
+
+func wrapRowScan(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errMetadataRowScan, err)
+}
+
+// scrapeViewMetadata collects db.server.view_metadata for every selected database.
+func (p *postgreSQLScraper) scrapeViewMetadata(ctx context.Context, cfg ViewMetadataCollection) (plog.Logs, error) {
+	if p.viewGate == nil {
+		p.viewGate = newMetadataGate(cfg.CollectionInterval, p.now)
+	}
+	var errs errsMux
+	p.forEachMetadataDatabase(ctx, p.viewGate, "view metadata", &errs, func(ctx context.Context, dbClient client, database string, timestamp pcommon.Timestamp) error {
+		return p.collectViewMetadata(ctx, dbClient, database, cfg, timestamp)
+	})
+	rb := p.setupLogsResourceBuilder(p.lb.NewResourceBuilder())
+	return p.lb.Emit(metadata.WithLogsResource(rb.Emit())), errs.combine()
+}
+
+func (p *postgreSQLScraper) collectViewMetadata(ctx context.Context, dbClient client, database string, cfg ViewMetadataCollection, timestamp pcommon.Timestamp) error {
+	limit := int(clampUintToInt64(cfg.MaxViews))
+	rows, queryErr := dbClient.getViewMetadata(ctx, int64(limit)+1, cfg.QueryTimeout)
+	if queryErr != nil && !errors.Is(queryErr, errMetadataRowScan) {
+		return queryErr
+	}
+	rows, truncated := trimToCap(rows, limit)
+	if truncated {
+		p.logger.Warn("View metadata truncated at the per-database cap",
+			zap.String("database", database), zap.Uint("cap", cfg.MaxViews))
+	}
+
+	var parseErrs error
+	for i := range rows {
+		row := &rows[i]
+		columns, err := parseTableMetadataColumns(row.columns)
+		if err != nil {
+			parseErrs = multierr.Append(parseErrs, fmt.Errorf("parse columns of view %s.%s: %w", row.schemaName, row.tableName, err))
+			continue
+		}
+		p.lb.RecordDbServerViewMetadataEvent(
+			ctx,
+			timestamp,
+			row.tableName,
+			formatNamespace(database, row.schemaName),
+			metadata.AttributeDbSystemNamePostgresql,
+			columns,
+			row.tableID,
+			row.definition,
+		)
+	}
+	return multierr.Combine(queryErr, wrapRowScan(parseErrs))
+}
+
+// forEachMetadataDatabase runs fn on each database the gate selects. A full run covers
+// every selected database; in between, only databases that failed are retried. Errors
+// name the database, and a missing grant is called out.
+func (p *postgreSQLScraper) forEachMetadataDatabase(
+	ctx context.Context,
+	gate *metadataGate,
+	kind string,
+	errs *errsMux,
+	fn func(ctx context.Context, dbClient client, database string, timestamp pcommon.Timestamp) error,
+) {
+	if err := ctx.Err(); err != nil {
+		errs.add(fmt.Errorf("%s: %w", kind, err))
+		return
+	}
+	full, retry, due := gate.plan()
+	if !due {
+		p.logger.Debug("Skipping " + kind + " collection: nothing is due")
+		return
+	}
+
+	databases := retry
+	if full {
+		var ok bool
+		if databases, ok = p.databasesToScrape(ctx, errs); !ok {
+			return
+		}
+		gate.fullRunStarted()
+	}
+
+	timestamp := pcommon.NewTimestampFromTime(p.now())
+	for i, database := range databases {
+		if err := ctx.Err(); err != nil {
+			errs.addPartial(fmt.Errorf("%s: %w", kind, err))
+			for _, rest := range databases[i:] {
+				gate.recordUnfinished(rest)
+			}
+			return
+		}
+		dbClient, err := p.clientFactory.getClient(ctx, database)
+		if err != nil {
+			errs.addPartial(fmt.Errorf("%s for database %q: %w", kind, database, err))
+			gate.record(database, false)
+			continue
+		}
+		err = fn(ctx, dbClient, database, timestamp)
+		dbClient.Close()
+		if err != nil {
+			switch {
+			case isInsufficientPrivilege(err):
+				err = fmt.Errorf("the role lacks a required privilege (insufficient_privilege): %w", err)
+			case isQueryCanceled(err):
+				err = fmt.Errorf("the server canceled the query, usually because it exceeded query_timeout: %w", err)
+			}
+			errs.addPartial(fmt.Errorf("%s for database %q: %w", kind, database, err))
+		}
+		// err may already be wrapped above; isInsufficientPrivilege uses errors.As to unwrap it.
+		// Retrying cannot fix a missing grant or bad row data; wait for the next full run.
+		gate.record(database, err == nil || errors.Is(err, errMetadataRowScan) || isInsufficientPrivilege(err))
+	}
+}
+
+// databasesToScrape resolves the databases for the metadata events: the configured
+// list, or every database on the server when none is set, minus exclude_databases.
+// Without a databases list and without exclude_databases, managed-service databases
+// are skipped as well. The bool is false when the list could not be obtained.
+func (p *postgreSQLScraper) databasesToScrape(ctx context.Context, errs *errsMux) ([]string, bool) {
+	databases := p.config.Databases
+	skipManaged := false
+	if len(databases) == 0 {
+		skipManaged = len(p.config.ExcludeDatabases) == 0
+		listClient, err := p.clientFactory.getClient(ctx, p.config.ConnectDatabase)
+		if err != nil {
+			errs.add(fmt.Errorf("list databases from %q: %w", p.config.ConnectDatabase, err))
+			return nil, false
+		}
+		defer listClient.Close()
+
+		dbList, dbErr := listClient.listDatabases(ctx)
+		if dbErr != nil {
+			errs.add(fmt.Errorf("list databases from %q: %w", p.config.ConnectDatabase, dbErr))
+			return nil, false
+		}
+		databases = dbList
+	}
+
+	var filtered []string
+	for _, db := range databases {
+		if p.isExcluded(db) || (skipManaged && slices.Contains(defaultManagedDatabaseExcludes, db)) {
+			continue
+		}
+		filtered = append(filtered, db)
+	}
+	return filtered, true
 }
 
 func attrString(atts map[string]any, key string) string {

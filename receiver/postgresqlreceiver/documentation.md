@@ -718,6 +718,25 @@ query sample
 | postgresql.blocking.lock.relation | The name of the relation (table) being waited on. Empty string when not blocked or when lock is not on a relation. | Any Str | - |
 | postgresql.blocking.transaction.start_time | UTC timestamp (RFC3339) when the current transaction started. Empty string when no active transaction. | Any Str | - |
 
+### db.server.table_metadata
+
+Structural inventory of a table, including its columns, indexes, and foreign keys. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.collection.name | The name of the table within the database. | Any Str | - |
+| db.namespace | The database namespace, following the `{database}|{schema}` format defined by OpenTelemetry semantic conventions for PostgreSQL. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Str: ``postgresql`` | - |
+| postgresql.schema.owner | The name of the role that owns the table's schema. | Any Str | - |
+| postgresql.table.columns | The columns of the table or view, each with name, data type, nullability, and default. Defaults apply to tables only. | Any Slice | - |
+| postgresql.table.foreign_keys | The foreign keys of the table, each with its name and definition. | Any Slice | - |
+| postgresql.table.id | The object identifier of the table or view. | Any Int | - |
+| postgresql.table.indexes | The indexes of the table, each with its name, definition, and state flags. | Any Slice | - |
+| postgresql.table.owner | The name of the role that owns the table. | Any Str | - |
+| postgresql.table.toast_table | The name of the table's overflow storage table, if one exists. | Any Str | - |
+
 ### db.server.top_query
 
 top query
@@ -743,6 +762,21 @@ top query
 | postgresql.total_exec_time | Total time spent executing the statement, in delta seconds. | Any Double | - |
 | postgresql.total_plan_time | Total time spent planning the statement, in delta seconds. | Any Double | - |
 | postgresql.query_plan | The execution plan used by PostgreSQL for the query. | Any Str | - |
+
+### db.server.view_metadata
+
+Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.collection.name | The name of the table within the database. | Any Str | - |
+| db.namespace | The database namespace, following the `{database}|{schema}` format defined by OpenTelemetry semantic conventions for PostgreSQL. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Str: ``postgresql`` | - |
+| postgresql.table.columns | The columns of the table or view, each with name, data type, nullability, and default. Defaults apply to tables only. | Any Slice | - |
+| postgresql.table.id | The object identifier of the table or view. | Any Int | - |
+| postgresql.view.definition | The view's defining SELECT statement. | Any Str | - |
 
 ## Resource Attributes
 

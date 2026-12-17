@@ -20,6 +20,24 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/postgresqlreceiver/internal/metadata"
 )
 
+func tableMetadataModifier(mod func(*TableMetadataCollection)) func(*Config) {
+	return func(cfg *Config) {
+		cfg.Username = "otel"
+		cfg.Password = "otel"
+		cfg.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = true
+		mod(&cfg.TableMetadataCollection)
+	}
+}
+
+func viewMetadataModifier(mod func(*ViewMetadataCollection)) func(*Config) {
+	return func(cfg *Config) {
+		cfg.Username = "otel"
+		cfg.Password = "otel"
+		cfg.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = true
+		mod(&cfg.ViewMetadataCollection)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	testCases := []struct {
 		desc                  string
@@ -150,6 +168,59 @@ func TestValidate(t *testing.T) {
 				errQueryPlanWithoutTopQuery,
 			},
 		},
+		{
+			desc:                  "table metadata max_tables zero",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.MaxTables = 0 }),
+			expected:              []error{errors.New("`table_metadata_collection.max_tables` must be greater than 0")},
+		},
+		{
+			desc:                  "table metadata max_columns zero",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.MaxColumns = 0 }),
+			expected:              []error{errors.New("`table_metadata_collection.max_columns` must be greater than 0")},
+		},
+		{
+			desc:                  "table metadata query_timeout zero",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.QueryTimeout = 0 }),
+			expected:              []error{errors.New("`table_metadata_collection.query_timeout` must be greater than 0")},
+		},
+		{
+			desc:                  "table metadata query_timeout negative",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.QueryTimeout = -time.Second }),
+			expected:              []error{errors.New("`table_metadata_collection.query_timeout` must be greater than 0")},
+		},
+		{
+			desc:                  "table metadata collection_interval negative",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.CollectionInterval = -time.Second }),
+			expected:              []error{errors.New("`table_metadata_collection.collection_interval` must not be less than 0")},
+		},
+		{
+			desc:                  "table metadata collection_interval zero is valid",
+			defaultConfigModifier: tableMetadataModifier(func(c *TableMetadataCollection) { c.CollectionInterval = 0 }),
+		},
+		{
+			desc:                  "view metadata max_views zero",
+			defaultConfigModifier: viewMetadataModifier(func(c *ViewMetadataCollection) { c.MaxViews = 0 }),
+			expected:              []error{errors.New("`view_metadata_collection.max_views` must be greater than 0")},
+		},
+		{
+			desc:                  "view metadata query_timeout zero",
+			defaultConfigModifier: viewMetadataModifier(func(c *ViewMetadataCollection) { c.QueryTimeout = 0 }),
+			expected:              []error{errors.New("`view_metadata_collection.query_timeout` must be greater than 0")},
+		},
+		{
+			desc:                  "view metadata collection_interval negative",
+			defaultConfigModifier: viewMetadataModifier(func(c *ViewMetadataCollection) { c.CollectionInterval = -time.Second }),
+			expected:              []error{errors.New("`view_metadata_collection.collection_interval` must not be less than 0")},
+		},
+		{
+			desc: "metadata events disabled ignore bad values",
+			defaultConfigModifier: func(cfg *Config) {
+				cfg.Username = "otel"
+				cfg.Password = "otel"
+				cfg.TableMetadataCollection = TableMetadataCollection{}
+				cfg.ViewMetadataCollection = ViewMetadataCollection{}
+			},
+		},
 	}
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
@@ -240,6 +311,17 @@ func TestLoadConfig(t *testing.T) {
 			MaxLifetime: ptr(time.Minute),
 			MaxIdle:     new(5),
 			MaxOpen:     new(10),
+		}
+		expected.TableMetadataCollection = TableMetadataCollection{
+			CollectionInterval: 900 * time.Second,
+			MaxColumns:         20,
+			MaxTables:          500,
+			QueryTimeout:       30 * time.Second,
+		}
+		expected.ViewMetadataCollection = ViewMetadataCollection{
+			CollectionInterval: 900 * time.Second,
+			MaxViews:           2000,
+			QueryTimeout:       45 * time.Second,
 		}
 
 		require.Equal(t, expected, cfg)
