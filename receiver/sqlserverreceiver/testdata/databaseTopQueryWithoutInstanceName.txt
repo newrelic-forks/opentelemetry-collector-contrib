@@ -1,4 +1,43 @@
-with qstats as (
+SET NOCOUNT ON;
+-- query_hash and query_plan_hash must stay varbinary(8): the DMV returns them with
+-- trailing 0x00 bytes trimmed, and binary(8) would pad them back.
+DECLARE @qstats TABLE (
+	sql_instance nvarchar(4000) NULL,
+	computer_name nvarchar(128) NULL,
+	object_id int NOT NULL,
+	query_plan_handle varbinary(64) NOT NULL,
+	last_elapsed_time bigint NULL,
+	last_execution_time nvarchar(30) NULL,
+	plan_creation_time nvarchar(30) NULL,
+	query_hash varbinary(8) NULL,
+	query_plan_hash varbinary(8) NULL,
+	execution_count bigint NULL,
+	total_elapsed_time bigint NULL,
+	total_worker_time bigint NULL,
+	total_logical_reads bigint NULL,
+	total_physical_reads bigint NULL,
+	total_logical_writes bigint NULL,
+	total_rows bigint NULL,
+	total_grant_kb bigint NULL,
+	statement_start_offset int NULL,
+	statement_end_offset int NULL,
+	rid int IDENTITY(1, 1) NOT NULL,
+	PRIMARY KEY CLUSTERED (query_plan_handle, rid)
+);
+DECLARE @proc_stats TABLE (
+	object_id int NOT NULL,
+	database_id int NOT NULL,
+	procedure_execution_count bigint NULL,
+	PRIMARY KEY CLUSTERED (object_id, database_id)
+);
+
+INSERT INTO @qstats (
+	sql_instance, computer_name, object_id, query_plan_handle, last_elapsed_time, last_execution_time,
+	plan_creation_time, query_hash, query_plan_hash, execution_count, total_elapsed_time, total_worker_time,
+	total_logical_reads, total_physical_reads, total_logical_writes, total_rows, total_grant_kb,
+	statement_start_offset, statement_end_offset)
+SELECT g.*, stats.statement_start_offset, stats.statement_end_offset
+FROM (
 	SELECT TOP(@maxSampleCount)
 		REPLACE(@@SERVERNAME,'\',':') AS [sql_instance],
 		HOST_NAME() AS [computer_name],
@@ -24,36 +63,54 @@ with qstats as (
 		qs.query_hash,
 		qs.query_plan_hash
 	HAVING MAX(DATEADD(ms, qs.last_elapsed_time / 1000, qs.last_execution_time)) > DATEADD(SECOND, @lookbackTime, GETDATE())
-),
-proc_stats AS (
+) AS g
+INNER JOIN sys.dm_exec_query_stats AS stats
+	ON g.query_plan_handle = stats.plan_handle
+	AND g.query_hash = stats.query_hash
+	AND g.query_plan_hash = stats.query_plan_hash;
+
+-- Every object_id is kept, including the negative ids of system procedures.
+INSERT INTO @proc_stats
 	SELECT
 		ps.object_id,
 		ps.database_id,
 		SUM(ps.execution_count) AS procedure_execution_count
 	FROM sys.dm_exec_procedure_stats AS ps
-	GROUP BY ps.object_id, ps.database_id
+	WHERE ps.object_id IN (SELECT object_id FROM @qstats)
+	GROUP BY ps.object_id, ps.database_id;
+
+-- Each plan is fetched once per distinct plan handle. The hints keep the optimizer
+-- from sorting or spooling the plan text.
+WITH plans AS (
+	SELECT h.query_plan_handle, qp.query_plan
+	FROM (SELECT DISTINCT query_plan_handle FROM @qstats) AS h
+		CROSS APPLY sys.dm_exec_text_query_plan(h.query_plan_handle, 0, -1) AS qp
 )
-SELECT qs.*,
-	SUBSTRING(st.text, (stats.statement_start_offset / 2) + 1,
-			 ((CASE statement_end_offset
+SELECT
+	qs.sql_instance, qs.computer_name, qs.object_id, qs.query_plan_handle, qs.last_elapsed_time, qs.last_execution_time,
+	qs.plan_creation_time, qs.query_hash, qs.query_plan_hash, qs.execution_count, qs.total_elapsed_time, qs.total_worker_time,
+	qs.total_logical_reads, qs.total_physical_reads, qs.total_logical_writes, qs.total_rows, qs.total_grant_kb,
+	SUBSTRING(st.text, (qs.statement_start_offset / 2) + 1,
+			 ((CASE qs.statement_end_offset
 				   WHEN -1 THEN DATALENGTH(st.text)
-				   ELSE stats.statement_end_offset END - stats.statement_start_offset) / 2) + 1) AS query_text,
+				   ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1) AS query_text,
 	ISNULL(DB_NAME(st.dbid), '') AS database_name,
-	ISNULL(qp.query_plan, '') AS query_plan,
+	ISNULL(p.query_plan, '') AS query_plan,
 	ISNULL(CASE WHEN qs.object_id > 0 THEN qs.object_id END, '') AS procedure_id,
          ISNULL(CASE WHEN qs.object_id > 0
                          THEN QUOTENAME(OBJECT_SCHEMA_NAME(qs.object_id, st.dbid))
                                          + N'.' + QUOTENAME(OBJECT_NAME(qs.object_id, st.dbid))
                     END, '') AS procedure_name,
 	ISNULL(pst.procedure_execution_count, 0) AS procedure_execution_count
-FROM qstats AS qs
-		INNER JOIN sys.dm_exec_query_stats AS stats
-			ON qs.query_plan_handle = stats.plan_handle
-			AND qs.query_hash = stats.query_hash
-			AND qs.query_plan_hash = stats.query_plan_hash
-		CROSS APPLY sys.dm_exec_query_plan(qs.query_plan_handle) AS qp
+FROM plans AS p
+		CROSS APPLY (
+			SELECT TOP (2147483647) q.*
+			FROM @qstats AS q
+			WHERE q.query_plan_handle = p.query_plan_handle
+		) AS qs
 		CROSS APPLY sys.dm_exec_sql_text(qs.query_plan_handle) AS st
-		LEFT JOIN proc_stats AS pst
+		LEFT JOIN @proc_stats AS pst
 			ON qs.object_id = pst.object_id
 			AND st.dbid = pst.database_id
-		WHERE st.text IS NOT NULL;
+		WHERE st.text IS NOT NULL
+OPTION (FORCE ORDER, LOOP JOIN, RECOMPILE);
