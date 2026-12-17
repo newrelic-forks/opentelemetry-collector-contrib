@@ -1449,6 +1449,25 @@ query sample
 | sqlserver.procedure_id | The SQL Server ID of the stored procedure, if any | Any Str | - |
 | sqlserver.procedure_name | The name of the stored procedure, if any | Any Str | - |
 
+### db.server.table_metadata
+
+Structural inventory of a table, including its columns, indexes, foreign keys, and partition count. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The database name. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Any Str | - |
+| sqlserver.object.id | The identifier of the table or view. | Any Int | - |
+| sqlserver.object.name | The name of the database object. | Any Str | - |
+| sqlserver.schema.name | The name of the database schema. | Any Str | - |
+| sqlserver.schema.owner | The database principal (user or role) that owns the schema. | Any Str | - |
+| sqlserver.table.columns | The columns of the table or view. Default values are reported for tables only. | Any Slice | - |
+| sqlserver.table.foreign_keys | The foreign keys of the table. | Any Slice | - |
+| sqlserver.table.indexes | The indexes of the table. | Any Slice | - |
+| sqlserver.table.partition_count | Number of partitions of the table. 1 for a non-partitioned table. | Any Int | - |
+
 ### db.server.top_procedure
 
 Aggregated performance metrics for the top stored procedures by elapsed time, computed as deltas over the collection interval. Correlates with db.server.top_query and db.server.query_sample via sqlserver.procedure_id.
@@ -1500,6 +1519,24 @@ top query
 | sqlserver.procedure_name | The name of the stored procedure, if any | Any Str | - |
 | sqlserver.query.last_started | Timestamp of when the SQL query last started executing (ISO 8601 format). | Any Str | - |
 | sqlserver.query.plan.creation_time | Timestamp of when the SQL query execution plan was compiled (ISO 8601 format). | Any Str | - |
+
+### db.server.view_metadata
+
+Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The database name. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Any Str | - |
+| sqlserver.object.id | The identifier of the table or view. | Any Int | - |
+| sqlserver.object.name | The name of the database object. | Any Str | - |
+| sqlserver.schema.name | The name of the database schema. | Any Str | - |
+| sqlserver.table.columns | The columns of the table or view. Default values are reported for tables only. | Any Slice | - |
+| sqlserver.view.create_time | Timestamp when the view was created, in ISO 8601 format with the UTC offset of the server. | Any Str | - |
+| sqlserver.view.definition | The SQL source text of the view. | Any Str | - |
+| sqlserver.view.modify_time | Timestamp when the view was last altered, in ISO 8601 format with the UTC offset of the server. | Any Str | - |
 
 ## Resource Attributes
 

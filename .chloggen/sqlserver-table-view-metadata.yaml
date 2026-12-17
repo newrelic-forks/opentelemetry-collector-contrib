@@ -1,0 +1,12 @@
+change_type: enhancement
+
+component: receiver/sql_server
+
+note: Add the `db.server.table_metadata` and `db.server.view_metadata` events.
+
+# TODO: the real tracking issue number is still needed; 0 is a placeholder.
+issues: [0]
+
+subtext:
+
+change_logs: [user]

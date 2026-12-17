@@ -74,6 +74,16 @@ func createDefaultConfig() component.Config {
 			TopProcedureCount:       250,
 			CollectionInterval:      time.Minute,
 		},
+		TableMetadataCollection: TableMetadataCollection{
+			CollectionInterval: 10 * time.Minute,
+			MaxTables:          300,
+			QueryTimeout:       60 * time.Second,
+		},
+		ViewMetadataCollection: ViewMetadataCollection{
+			CollectionInterval: 10 * time.Minute,
+			MaxViews:           1000,
+			QueryTimeout:       60 * time.Second,
+		},
 	}
 }
 
@@ -154,6 +164,14 @@ func setupLogQueries(cfg *Config) []string {
 
 	if cfg.LogsBuilderConfig.Events.DbServerTopProcedure.Enabled {
 		queries = append(queries, getSQLServerTopProcedureQuery())
+	}
+
+	if cfg.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled {
+		queries = append(queries, getSQLServerTableMetadataQuery())
+	}
+
+	if cfg.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled {
+		queries = append(queries, getSQLServerViewMetadataQuery())
 	}
 
 	return queries

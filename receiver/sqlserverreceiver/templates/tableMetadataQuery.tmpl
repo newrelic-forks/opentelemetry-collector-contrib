@@ -1,0 +1,100 @@
+SET DEADLOCK_PRIORITY -10;
+IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,5,8) BEGIN
+	DECLARE @ErrorMessage AS nvarchar(500) = 'Connection string Server:'+ @@ServerName + ',Database:' + DB_NAME() +' is not a SQL Server Standard, Enterprise, Express, Azure SQL Database or Azure SQL Managed Instance. This query is only supported on these editions.';
+	RAISERROR (@ErrorMessage,11,1)
+	RETURN
+END;
+
+-- This query runs once per target database (the caller issues "USE [db];" ahead of
+-- it, or on Azure SQL Database the connection is already scoped to one database), so
+-- every catalog view below is implicitly scoped to "the current database" — there is
+-- no cross-database join, dynamic SQL, or per-database cursor here.
+WITH schemas AS (
+	SELECT s.name AS schema_name, s.schema_id, dp.name AS owner_name
+	FROM sys.schemas AS s
+	LEFT JOIN sys.database_principals dp ON dp.principal_id = s.principal_id
+	WHERE s.name NOT IN ('sys', 'information_schema')
+),
+tables AS (
+	SELECT object_id AS table_id, name AS table_name, schema_id
+	FROM sys.tables
+	WHERE is_ms_shipped = 0
+),
+schema_tables AS (
+	SELECT TOP (@maxTables + 1) t.table_id, t.table_name, s.schema_name, s.schema_id, s.owner_name
+	FROM tables t
+	JOIN schemas s ON t.schema_id = s.schema_id
+	ORDER BY s.schema_name, t.table_name
+),
+partition_counts AS (
+	SELECT object_id AS table_id, COUNT(*) AS partition_count
+	FROM sys.partitions
+	WHERE index_id IN (0, 1) AND object_id IN (SELECT table_id FROM schema_tables)
+	GROUP BY object_id
+)
+SELECT
+	REPLACE(@@SERVERNAME,'\',':') AS sql_instance,
+	HOST_NAME() AS computer_name,
+	DB_NAME() AS database_name,
+	st.schema_name, st.owner_name, st.table_id, st.table_name,
+	ISNULL(pj.partition_count, 1) AS partition_count,
+	(
+		SELECT c.name, t.name AS data_type,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('binary', 'char', 'nchar', 'nvarchar', 'varbinary', 'varchar') THEN c.max_length END AS max_length,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('decimal', 'numeric') THEN c.precision END AS precision,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('datetime2', 'datetimeoffset', 'decimal', 'numeric', 'time') THEN c.scale END AS scale,
+			   dc.definition AS [default],
+			   c.is_nullable AS nullable
+		FROM sys.columns c
+		JOIN sys.types t ON c.user_type_id = t.user_type_id
+		LEFT JOIN sys.default_constraints dc ON c.default_object_id = dc.object_id
+		WHERE c.object_id = st.table_id
+		ORDER BY c.column_id
+		FOR JSON PATH
+	) AS columns_json,
+	(
+		SELECT
+			i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint,
+			i.is_disabled, MAX(i.filter_definition) AS filter_definition,
+			STRING_AGG(
+				CASE WHEN ic.is_included_column = 0 AND ic.key_ordinal > 0 THEN
+					CASE WHEN ic.is_descending_key = 1 THEN c.name + ' DESC' ELSE c.name END
+				END, ','
+			) WITHIN GROUP (ORDER BY sk.sort_key) AS key_columns,
+			STRING_AGG(
+				CASE WHEN ic.is_included_column = 1 THEN c.name END, ','
+			) WITHIN GROUP (ORDER BY sk.sort_key) AS included_columns
+		FROM sys.indexes i
+		JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+		JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+		CROSS APPLY (
+			SELECT CASE WHEN ic.is_included_column = 0 AND ic.key_ordinal > 0
+						THEN ic.key_ordinal ELSE ic.index_column_id END AS sort_key
+		) sk
+		WHERE i.object_id = st.table_id AND i.type <> 0
+		GROUP BY i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key,
+				 i.is_unique_constraint, i.is_disabled
+		FOR JSON PATH
+	) AS indexes_json,
+	(
+		SELECT
+			FK.name AS foreign_key_name,
+			OBJECT_NAME(FK.parent_object_id) AS referencing_table,
+			STRING_AGG(COL_NAME(FKC.parent_object_id, FKC.parent_column_id), ',')
+				WITHIN GROUP (ORDER BY FKC.constraint_column_id) AS referencing_column,
+			OBJECT_SCHEMA_NAME(FK.referenced_object_id) AS referenced_schema,
+			OBJECT_NAME(FK.referenced_object_id) AS referenced_table,
+			STRING_AGG(COL_NAME(FKC.referenced_object_id, FKC.referenced_column_id), ',')
+				WITHIN GROUP (ORDER BY FKC.constraint_column_id) AS referenced_column,
+			FK.delete_referential_action_desc AS delete_action,
+			FK.update_referential_action_desc AS update_action
+		FROM sys.foreign_keys FK
+		JOIN sys.foreign_key_columns FKC ON FK.object_id = FKC.constraint_object_id
+		WHERE FK.parent_object_id = st.table_id
+		GROUP BY FK.name, FK.parent_object_id, FK.referenced_object_id,
+				 FK.delete_referential_action_desc, FK.update_referential_action_desc
+		FOR JSON PATH
+	) AS foreign_keys_json
+FROM schema_tables st
+LEFT JOIN partition_counts pj ON st.table_id = pj.table_id
+ORDER BY st.schema_name, st.table_name;

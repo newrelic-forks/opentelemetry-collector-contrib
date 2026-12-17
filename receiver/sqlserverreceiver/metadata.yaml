@@ -251,6 +251,10 @@ attributes:
     description: Number of logical reads (data read from cache/memory).
     type: int
     requirement_level: recommended
+  sqlserver.object.id:
+    description: The identifier of the table or view.
+    type: int
+    requirement_level: recommended
   sqlserver.object.name:
     description: The name of the database object.
     type: string
@@ -364,6 +368,10 @@ attributes:
     description: The name of the database schema.
     type: string
     requirement_level: recommended
+  sqlserver.schema.owner:
+    description: The database principal (user or role) that owns the schema.
+    type: string
+    requirement_level: recommended
   sqlserver.session.duration:
     description: Total elapsed time in seconds since the session was established (login time).
     type: double
@@ -379,6 +387,23 @@ attributes:
   sqlserver.session_status:
     description: Status of the session (e.g., running, sleeping).
     type: string
+    requirement_level: recommended
+  # Table and view metadata
+  sqlserver.table.columns:
+    description: The columns of the table or view. Default values are reported for tables only.
+    type: slice
+    requirement_level: recommended
+  sqlserver.table.foreign_keys:
+    description: The foreign keys of the table.
+    type: slice
+    requirement_level: recommended
+  sqlserver.table.indexes:
+    description: The indexes of the table.
+    type: slice
+    requirement_level: recommended
+  sqlserver.table.partition_count:
+    description: Number of partitions of the table. 1 for a non-partitioned table.
+    type: int
     requirement_level: recommended
   sqlserver.tempdb.allocation.page_type:
     description: The type of tempdb page latch wait. `other` covers page latch waits on ordinary (non-allocation-map) pages.
@@ -430,6 +455,18 @@ attributes:
   sqlserver.transaction_isolation_level:
     description: Transaction isolation level used in the session. Represented as numeric constant.
     type: int
+    requirement_level: recommended
+  sqlserver.view.create_time:
+    description: Timestamp when the view was created, in ISO 8601 format with the UTC offset of the server.
+    type: string
+    requirement_level: recommended
+  sqlserver.view.definition:
+    description: The SQL source text of the view.
+    type: string
+    requirement_level: recommended
+  sqlserver.view.modify_time:
+    description: Timestamp when the view was last altered, in ISO 8601 format with the UTC offset of the server.
+    type: string
     requirement_level: recommended
   sqlserver.wait.resource.id:
     description: SQL Server identifier for the locked or waited-on resource, if available.
@@ -586,6 +623,21 @@ events:
       - sqlserver.procedure_id
       - sqlserver.procedure_name
 
+  db.server.table_metadata:
+    enabled: false
+    description: Structural inventory of a table, including its columns, indexes, foreign keys, and partition count. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - sqlserver.object.id
+      - sqlserver.object.name
+      - sqlserver.schema.name
+      - sqlserver.schema.owner
+      - sqlserver.table.columns
+      - sqlserver.table.foreign_keys
+      - sqlserver.table.indexes
+      - sqlserver.table.partition_count
+
   db.server.top_procedure:
     enabled: false
     description: Aggregated performance metrics for the top stored procedures by elapsed time, computed as deltas over the collection interval. Correlates with db.server.top_query and db.server.query_sample via sqlserver.procedure_id.
@@ -629,6 +681,20 @@ events:
       - sqlserver.procedure_name
       - sqlserver.query.last_started
       - sqlserver.query.plan.creation_time
+
+  db.server.view_metadata:
+    enabled: false
+    description: Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - sqlserver.object.id
+      - sqlserver.object.name
+      - sqlserver.schema.name
+      - sqlserver.table.columns
+      - sqlserver.view.create_time
+      - sqlserver.view.definition
+      - sqlserver.view.modify_time
 
 metrics:
   sqlserver.access.scan.rate:
