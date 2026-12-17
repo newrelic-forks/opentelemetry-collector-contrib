@@ -1,0 +1,33 @@
+/* otel-collector */
+WITH selected AS (
+    SELECT /*+ MATERIALIZE */ v.CON_ID, v.OWNER, v.VIEW_NAME, v.TEXT_VC
+    FROM CDB_VIEWS v
+    WHERE v.CON_ID = /*CON_ID*/
+      AND v.OWNER NOT IN (SELECT u.USERNAME FROM CDB_USERS u WHERE u.ORACLE_MAINTAINED = 'Y' AND u.CON_ID = /*CON_ID*/)
+    ORDER BY v.OWNER, v.VIEW_NAME
+    FETCH FIRST :1 ROWS ONLY
+),
+columns_agg AS (
+    SELECT c.OWNER, c.TABLE_NAME,
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'name' VALUE c.COLUMN_NAME,
+                'data_type' VALUE c.DATA_TYPE,
+                'data_length' VALUE c.DATA_LENGTH,
+                'nullable' VALUE c.NULLABLE RETURNING CLOB
+            ) ORDER BY c.COLUMN_ID RETURNING CLOB
+        ) AS COLUMNS_JSON
+    FROM CDB_TAB_COLUMNS c
+    JOIN selected sc ON sc.OWNER = c.OWNER AND sc.VIEW_NAME = c.TABLE_NAME
+    WHERE c.CON_ID = /*CON_ID*/
+    GROUP BY c.OWNER, c.TABLE_NAME
+)
+SELECT
+    v.OWNER AS SCHEMA_NAME, v.VIEW_NAME,
+    NVL(ctr.NAME, '') AS DB_NAMESPACE,
+    COALESCE(ca.COLUMNS_JSON, TO_CLOB('[]')) AS COLUMNS_JSON,
+    v.TEXT_VC AS DEFINITION
+FROM selected v
+LEFT JOIN V$CONTAINERS ctr ON ctr.CON_ID = v.CON_ID
+LEFT JOIN columns_agg ca ON ca.OWNER = v.OWNER AND ca.TABLE_NAME = v.VIEW_NAME
+ORDER BY v.CON_ID, v.OWNER, v.VIEW_NAME

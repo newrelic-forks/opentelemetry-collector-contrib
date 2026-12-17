@@ -324,6 +324,53 @@ pool, so the row is discarded rather than emitted as a bogus value.
 See "CDB-root connections and container-scoped dictionary views" below for how this event
 behaves on a CDB-root connection.
 
+### `db.server.table_metadata` and `db.server.view_metadata`
+
+Give a structural inventory of tables and views. For tables: columns (name, type,
+length, nullability), indexes (name, type, uniqueness, column names), foreign keys, the
+partitioning scheme, and whether the table backs a materialized view. For views: columns and the defining statement. A view definition longer than 4000 characters is truncated at 4000 characters. Both run
+on their own, slower collection interval (default 10m) since structure changes only on DDL.
+Both events are off by default. Requires Oracle Database 19c or later; on an older
+version the events are skipped with a warning.
+
+Each collection is capped per database: `max_tables` (default 300) and `max_views` (default
+1000) apply to each pluggable database separately on a CDB root, ordered by schema and then name.
+When a database has more, the extra ones are dropped and one warning names the database and the
+cap. Each query is bounded by `query_timeout` (default 60s). A failure in one database is
+reported as a partial error that names it, and only the failed databases are retried, at most
+once per minute (or once per `collection_interval` if that is shorter). A missing grant is not
+retried until the next full collection.
+
+The user needs `SELECT` on these views (the last is needed only for the view event):
+
+```sql
+GRANT SELECT ON DBA_CONS_COLUMNS TO <username>;
+GRANT SELECT ON DBA_CONSTRAINTS TO <username>;
+GRANT SELECT ON DBA_IND_COLUMNS TO <username>;
+GRANT SELECT ON DBA_INDEXES TO <username>;
+GRANT SELECT ON DBA_MVIEWS TO <username>;
+GRANT SELECT ON DBA_PART_KEY_COLUMNS TO <username>;
+GRANT SELECT ON DBA_PART_TABLES TO <username>;
+GRANT SELECT ON DBA_TAB_COLUMNS TO <username>;
+GRANT SELECT ON DBA_TABLES TO <username>;
+GRANT SELECT ON DBA_USERS TO <username>;
+GRANT SELECT ON DBA_VIEWS TO <username>;  -- only if db.server.view_metadata is enabled
+GRANT SELECT ON V_$CONTAINERS TO <username>;  -- database name (DB_NAMESPACE attribute)
+```
+
+`DBA_USERS` is used to leave out Oracle-maintained schemas from the inventory.
+
+A non-CDB or direct pluggable-database connection has no startup probe. A missing grant shows
+up on the first collection as an error that names the unreadable views, and is reported again
+only at the next full collection.
+
+> [!NOTE]
+> Use the `DBA_*` views above, not `ALL_*`: `ALL_*` views silently return zero rows, not an
+> error, for objects the monitoring user doesn't own, so the inventory would look empty.
+
+See "CDB-root connections and container-scoped dictionary views" below for the `CDB_*`
+equivalents needed on a multi-PDB CDB root.
+
 ### CDB-root connections and container-scoped dictionary views
 
 `DBA_*` dictionary views only expose the container you are connected to, while the `V$` views
@@ -339,6 +386,7 @@ on `CON_ID` as well as the object id:
 | `db.server.top_query` | `CDB_PROCEDURES`, plus `CON_ID` in the `PROCEDURE_EXECUTIONS` grouping | wrong or empty `procedure_name`; execution counts merged across PDBs |
 | `db.server.top_procedure` | `CDB_PROCEDURES` | wrong or empty `procedure_name`; procedures merged across PDBs |
 | `db.server.query_sample` | `CDB_PROCEDURES`, `CDB_OBJECTS` | wrong or empty `procedure_name` and blocked-object owner/name |
+| `db.server.table_metadata`, `db.server.view_metadata` | the `CDB_*` counterparts of the views listed under `db.server.table_metadata` above | tables/views from every PDB attributed to the root container, or cross-PDB name/id collisions |
 
 `top_query` and `top_procedure` only need `CDB_PROCEDURES`; `query_sample` additionally needs
 `CDB_OBJECTS`. The two grants are probed independently at startup, so a CDB root with only
@@ -350,8 +398,48 @@ GRANT SELECT ON CDB_PROCEDURES TO <username> CONTAINER=ALL;
 GRANT SELECT ON CDB_OBJECTS TO <username> CONTAINER=ALL;
 ```
 
-Users holding `SELECT_CATALOG_ROLE` inherit both and need no explicit grant. Non-CDB and
-direct-PDB connections continue to use the `DBA_*` views and need nothing extra.
+`table_metadata` and `view_metadata` need their own `CDB_*` grant set, granted independently of
+the procedure and query-sample grants above, plus `SELECT` on `V_$CONTAINERS` (used to list the
+databases). On a CDB root every view is probed at startup, so one missing grant is named in a
+single warning instead of failing each scrape:
+
+```sql
+GRANT SELECT ON CDB_CONS_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_CONSTRAINTS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_IND_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_INDEXES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_MVIEWS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_PART_KEY_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_PART_TABLES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_TAB_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_TABLES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_USERS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_VIEWS TO <username> CONTAINER=ALL;              -- only if db.server.view_metadata is enabled
+```
+
+On a CDB root the receiver lists the open pluggable databases and runs one query per database,
+with its own cap and timeout. A user can hold every grant and still see no rows for a pluggable
+database when its container-data attribute excludes it; the receiver then warns that no tables
+were returned for that database. A database that is simply empty is logged at debug level.
+
+On a CDB root, a common user also needs the container-data attribute set, otherwise `V$CONTAINERS`
+shows only `CDB$ROOT` and no pluggable database is collected (the receiver logs one warning):
+
+```sql
+ALTER USER <common user> SET CONTAINER_DATA=ALL CONTAINER=CURRENT;
+```
+
+A CDB-root user also needs `SELECT` on `V_$INSTANCE` and `V_$DATABASE`. Without both, the
+connection is not recognised as a CDB root, so the receiver uses the `DBA_*` views and reports
+`missing SELECT on DBA_*`.
+
+```sql
+GRANT SELECT ON V_$INSTANCE TO <username>;
+GRANT SELECT ON V_$DATABASE TO <username>;
+```
+
+Users holding `SELECT_CATALOG_ROLE` inherit all of the above and need no explicit grant. Non-CDB
+and direct-PDB connections continue to use the `DBA_*` views and need nothing extra.
 
 > [!NOTE]
 > Each grant is probed once at startup. If a grant is missing, the receiver logs a warning and
@@ -373,9 +461,31 @@ GRANT SELECT ON V_$LOCK TO <username>;
 GRANT SELECT ON V_$CONTAINERS TO <username>;
 GRANT SELECT ON DBA_OBJECTS TO <username>;
 GRANT SELECT ON DBA_PROCEDURES TO <username>;
+GRANT SELECT ON DBA_CONSTRAINTS TO <username>;
+GRANT SELECT ON DBA_CONS_COLUMNS TO <username>;
+GRANT SELECT ON DBA_INDEXES TO <username>;
+GRANT SELECT ON DBA_IND_COLUMNS TO <username>;
+GRANT SELECT ON DBA_MVIEWS TO <username>;
+GRANT SELECT ON DBA_PART_KEY_COLUMNS TO <username>;
+GRANT SELECT ON DBA_PART_TABLES TO <username>;
+GRANT SELECT ON DBA_TABLES TO <username>;
+GRANT SELECT ON DBA_TAB_COLUMNS TO <username>;
+GRANT SELECT ON DBA_USERS TO <username>;
+GRANT SELECT ON DBA_VIEWS TO <username>;
 -- Optional, CDB-root connections only (see "CDB-root connections" above):
 GRANT SELECT ON CDB_PROCEDURES TO <username> CONTAINER=ALL;
 GRANT SELECT ON CDB_OBJECTS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_CONS_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_CONSTRAINTS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_IND_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_INDEXES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_MVIEWS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_PART_KEY_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_PART_TABLES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_TAB_COLUMNS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_TABLES TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_USERS TO <username> CONTAINER=ALL;
+GRANT SELECT ON CDB_VIEWS TO <username> CONTAINER=ALL;
 ```
 
 ### AWS RDS Oracle grants
@@ -469,6 +579,10 @@ receivers:
         enabled: true
       db.server.query_plan:                      # reports the execution plan on its own event, off db.server.top_query
         enabled: true
+      db.server.table_metadata:
+        enabled: true
+      db.server.view_metadata:
+        enabled: false
     top_query_collection:                        # this collection exports the most expensive queries as logs
       max_query_sample_count: 1000               # maximum number of samples collected from db to filter the top N
       top_query_count: 200                       # The maximum number of queries (N) for which the metrics would be reported
@@ -483,6 +597,14 @@ receivers:
       max_procedure_sample_count: 1000           # maximum number of rows fetched from db to rank the top N by delta
       top_procedure_count: 250                   # The maximum number of procedures (N) for which the metrics would be reported
       collection_interval: 60s                   # collection interval for procedure metrics collection specifically
+    table_metadata_collection:                   # this collection exports table structure inventory as logs
+      max_tables: 300                            # maximum number of tables to report per database (per pluggable database on a CDB root)
+      collection_interval: 10m                   # collection interval for table metadata specifically
+      query_timeout: 60s                         # timeout for each table metadata query
+    view_metadata_collection:                    # this collection exports view structure inventory as logs
+      max_views: 1000                            # maximum number of views to report per database (per pluggable database on a CDB root)
+      collection_interval: 10m                   # collection interval for view metadata specifically
+      query_timeout: 60s                         # timeout for each view metadata query
 ```
 
 ## SQL Comment Extraction

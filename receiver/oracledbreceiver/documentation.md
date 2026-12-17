@@ -1802,6 +1802,24 @@ Per-session wait event statistics from v$session_event.
 | oracledb.wait.duration | Total time waited in seconds for the wait event. | Any Double | - |
 | db.namespace | The database name. | Any Str | - |
 
+### db.server.table_metadata
+
+Structural inventory of a table, including its columns, indexes, foreign keys, partitioning scheme, and materialized-view classification. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The database name. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Any Str | - |
+| oracledb.table.columns | The columns of the table or view. | Any Slice | - |
+| oracledb.table.foreign_keys | The foreign keys defined on the table. | Any Slice | - |
+| oracledb.table.indexes | The indexes defined on the table. | Any Slice | - |
+| oracledb.table.is_materialized_view | Whether this table's backing segment is a materialized view rather than an ordinary base table. | Any Bool | - |
+| oracledb.table.name | The name of the table or view. | Any Str | - |
+| oracledb.table.partitions | The partitioning scheme of the table, as a single summary entry. Empty for an unpartitioned table. | Any Slice | - |
+| oracledb.table.schema.name | The schema (owner) of the table or view. | Any Str | - |
+
 ### db.server.top_procedure
 
 Aggregated performance metrics for the top stored procedures by elapsed time, derived from V$SQL grouped by PROGRAM_ID and joined to DBA_PROCEDURES, with delta computation on cumulative counters. Correlates with db.server.top_query and db.server.query_sample via oracledb.procedure_id.
@@ -1872,6 +1890,21 @@ Collection of event metrics for top N queries, filtered based on the highest CPU
 | oracledb.plan_hash_value | Numeric representation of the execution plan. | Any Str | - |
 | oracledb.plan.first_load | Time at which the plan was first loaded into the library cache, in ISO 8601 format (UTC). | Any Str | - |
 | oracledb.plan.last_load | Plan load time, in ISO 8601 format (UTC). | Any Str | - |
+
+### db.server.view_metadata
+
+Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The database name. | Any Str | - |
+| db.system.name | The database management system (DBMS) product as identified by the client instrumentation. | Any Str | - |
+| oracledb.table.columns | The columns of the table or view. | Any Slice | - |
+| oracledb.table.name | The name of the table or view. | Any Str | - |
+| oracledb.table.schema.name | The schema (owner) of the table or view. | Any Str | - |
+| oracledb.view.definition | The view's defining SELECT statement. | Any Str | - |
 
 ## Resource Attributes
 

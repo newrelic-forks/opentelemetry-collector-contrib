@@ -1,0 +1,113 @@
+/* otel-collector */
+WITH selected AS (
+    SELECT /*+ MATERIALIZE */ t.OWNER, t.TABLE_NAME
+    FROM DBA_TABLES t
+    WHERE t.DROPPED = 'NO'
+      AND t.OWNER NOT IN (SELECT u.USERNAME FROM DBA_USERS u WHERE u.ORACLE_MAINTAINED = 'Y')
+    ORDER BY t.OWNER, t.TABLE_NAME
+    FETCH FIRST :1 ROWS ONLY
+),
+columns_agg AS (
+    SELECT c.OWNER, c.TABLE_NAME,
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'name' VALUE c.COLUMN_NAME,
+                'data_type' VALUE c.DATA_TYPE,
+                'data_length' VALUE c.DATA_LENGTH,
+                'nullable' VALUE c.NULLABLE RETURNING CLOB
+            ) ORDER BY c.COLUMN_ID RETURNING CLOB
+        ) AS COLUMNS_JSON
+    FROM DBA_TAB_COLUMNS c
+    JOIN selected sc ON sc.OWNER = c.OWNER AND sc.TABLE_NAME = c.TABLE_NAME
+    GROUP BY c.OWNER, c.TABLE_NAME
+),
+indexes_agg AS (
+    SELECT i.OWNER, i.TABLE_NAME,
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'name' VALUE i.INDEX_NAME,
+                'index_type' VALUE i.INDEX_TYPE,
+                'uniqueness' VALUE i.UNIQUENESS,
+                'column_names' VALUE i.COLUMN_NAMES RETURNING CLOB
+            ) RETURNING CLOB
+        ) AS INDEXES_JSON
+    FROM (
+        SELECT ic.TABLE_OWNER AS OWNER, ic.TABLE_NAME, ic.INDEX_OWNER, ic.INDEX_NAME,
+            MAX(ix.INDEX_TYPE) AS INDEX_TYPE, MAX(ix.UNIQUENESS) AS UNIQUENESS,
+            LISTAGG(ic.COLUMN_NAME, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY ic.COLUMN_POSITION) AS COLUMN_NAMES
+        FROM DBA_IND_COLUMNS ic
+        JOIN selected si ON si.OWNER = ic.TABLE_OWNER AND si.TABLE_NAME = ic.TABLE_NAME
+        JOIN DBA_INDEXES ix ON ix.INDEX_NAME = ic.INDEX_NAME AND ix.OWNER = ic.INDEX_OWNER
+        GROUP BY ic.TABLE_OWNER, ic.TABLE_NAME, ic.INDEX_OWNER, ic.INDEX_NAME
+    ) i
+    GROUP BY i.OWNER, i.TABLE_NAME
+),
+foreign_keys_agg AS (
+    SELECT fk.OWNER, fk.TABLE_NAME,
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'name' VALUE fk.CONSTRAINT_NAME,
+                'column_names' VALUE fk.COLUMN_NAMES,
+                'referenced_schema' VALUE fk.R_OWNER,
+                'referenced_table_name' VALUE fk.R_TABLE_NAME,
+                'referenced_column_names' VALUE fk.R_COLUMN_NAMES,
+                'delete_rule' VALUE fk.DELETE_RULE RETURNING CLOB
+            ) RETURNING CLOB
+        ) AS FOREIGN_KEYS_JSON
+    FROM (
+        SELECT fc.OWNER, fc.TABLE_NAME, fc.CONSTRAINT_NAME, fc.DELETE_RULE,
+            rc.OWNER AS R_OWNER, rc.TABLE_NAME AS R_TABLE_NAME,
+            LISTAGG(cc.COLUMN_NAME, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY cc.POSITION) AS COLUMN_NAMES,
+            LISTAGG(rcc.COLUMN_NAME, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY rcc.POSITION) AS R_COLUMN_NAMES
+        FROM DBA_CONSTRAINTS fc
+        JOIN selected sf ON sf.OWNER = fc.OWNER AND sf.TABLE_NAME = fc.TABLE_NAME
+        JOIN DBA_CONS_COLUMNS cc ON cc.CONSTRAINT_NAME = fc.CONSTRAINT_NAME AND cc.OWNER = fc.OWNER
+        JOIN DBA_CONSTRAINTS rc ON rc.CONSTRAINT_NAME = fc.R_CONSTRAINT_NAME AND rc.OWNER = fc.R_OWNER
+        JOIN DBA_CONS_COLUMNS rcc ON rcc.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND rcc.OWNER = rc.OWNER
+            AND rcc.POSITION = cc.POSITION
+        WHERE fc.CONSTRAINT_TYPE = 'R'
+        GROUP BY fc.OWNER, fc.TABLE_NAME, fc.CONSTRAINT_NAME, fc.DELETE_RULE, rc.OWNER, rc.TABLE_NAME
+    ) fk
+    GROUP BY fk.OWNER, fk.TABLE_NAME
+),
+partitions_agg AS (
+    SELECT pt.OWNER, pt.TABLE_NAME,
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'partitioning_type' VALUE pt.PARTITIONING_TYPE,
+                'subpartitioning_type' VALUE pt.SUBPARTITIONING_TYPE,
+                'partition_count' VALUE pt.PARTITION_COUNT,
+                'partition_key_columns' VALUE pkc.KEY_COLUMNS RETURNING CLOB
+            ) RETURNING CLOB
+        ) AS PARTITIONS_JSON
+    FROM DBA_PART_TABLES pt
+    JOIN selected sp ON sp.OWNER = pt.OWNER AND sp.TABLE_NAME = pt.TABLE_NAME
+    LEFT JOIN (
+        SELECT k.OWNER, k.NAME,
+            LISTAGG(k.COLUMN_NAME, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY k.COLUMN_POSITION) AS KEY_COLUMNS
+        FROM DBA_PART_KEY_COLUMNS k
+        JOIN selected sk ON sk.OWNER = k.OWNER AND sk.TABLE_NAME = k.NAME
+        WHERE k.OBJECT_TYPE = 'TABLE'
+        GROUP BY k.OWNER, k.NAME
+    ) pkc ON pkc.OWNER = pt.OWNER AND pkc.NAME = pt.TABLE_NAME
+    GROUP BY pt.OWNER, pt.TABLE_NAME
+),
+mviews AS (
+    SELECT mv.OWNER, mv.MVIEW_NAME AS TABLE_NAME
+    FROM DBA_MVIEWS mv
+)
+SELECT
+    t.OWNER AS SCHEMA_NAME, t.TABLE_NAME,
+    NVL((SELECT c.NAME FROM V$CONTAINERS c WHERE c.CON_ID = TO_NUMBER(SYS_CONTEXT('USERENV', 'CON_ID'))), '') AS DB_NAMESPACE,
+    COALESCE(ca.COLUMNS_JSON, TO_CLOB('[]')) AS COLUMNS_JSON,
+    COALESCE(ia.INDEXES_JSON, TO_CLOB('[]')) AS INDEXES_JSON,
+    COALESCE(fka.FOREIGN_KEYS_JSON, TO_CLOB('[]')) AS FOREIGN_KEYS_JSON,
+    COALESCE(pa.PARTITIONS_JSON, TO_CLOB('[]')) AS PARTITIONS_JSON,
+    CASE WHEN mvw.TABLE_NAME IS NOT NULL THEN 'Y' ELSE 'N' END AS IS_MATERIALIZED_VIEW
+FROM selected t
+LEFT JOIN columns_agg ca ON ca.OWNER = t.OWNER AND ca.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN indexes_agg ia ON ia.OWNER = t.OWNER AND ia.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN foreign_keys_agg fka ON fka.OWNER = t.OWNER AND fka.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN partitions_agg pa ON pa.OWNER = t.OWNER AND pa.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN mviews mvw ON mvw.OWNER = t.OWNER AND mvw.TABLE_NAME = t.TABLE_NAME
+ORDER BY t.OWNER, t.TABLE_NAME

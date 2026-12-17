@@ -57,6 +57,16 @@ func createDefaultConfig() component.Config {
 			TopProcedureCount:       250,
 			CollectionInterval:      time.Minute,
 		},
+		TableMetadataCollection: TableMetadataCollection{
+			CollectionInterval: 10 * time.Minute,
+			MaxTables:          300,
+			QueryTimeout:       time.Minute,
+		},
+		ViewMetadataCollection: ViewMetadataCollection{
+			CollectionInterval: 10 * time.Minute,
+			MaxViews:           1000,
+			QueryTimeout:       time.Minute,
+		},
 	}
 }
 
@@ -191,7 +201,7 @@ func createLogsReceiverFunc(sqlOpenerFunc sqlOpenerFunc, clientProviderFunc clie
 			if dbCleanup != nil {
 				dbCleanup()
 			}
-		}, procedureMetricCache, sqlCfg.ProcedureMetrics)
+		}, procedureMetricCache, sqlCfg.ProcedureMetrics, sqlCfg.TableMetadataCollection, sqlCfg.ViewMetadataCollection)
 		if err != nil {
 			return nil, err
 		}

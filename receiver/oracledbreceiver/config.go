@@ -70,6 +70,14 @@ var (
 	errQueryPlanWithoutTopQuery = errors.New("`db.server.query_plan` requires `db.server.top_query` to be enabled")
 
 	errMaxProcedureSampleCount = errors.New("`max_procedure_sample_count` must be between 1 and 10000")
+
+	errTableMetadataInterval     = errors.New("`table_metadata_collection::collection_interval` must not be less than 0")
+	errTableMetadataMaxTables    = errors.New("`table_metadata_collection::max_tables` must be greater than 0")
+	errTableMetadataQueryTimeout = errors.New("`table_metadata_collection::query_timeout` must be greater than 0")
+	errViewMetadataInterval      = errors.New("`view_metadata_collection::collection_interval` must not be less than 0")
+	errViewMetadataMaxViews      = errors.New("`view_metadata_collection::max_views` must be greater than 0")
+	errViewMetadataQueryTimeout  = errors.New("`view_metadata_collection::query_timeout` must be greater than 0")
+
 	// Ceiling is higher than top_query_count: a database has far fewer program units than cached statements.
 	errTopProcedureCount = errors.New("`top_procedure_count` must be between 1 and 1000 and less than or equal to `max_procedure_sample_count`")
 )
@@ -135,6 +143,39 @@ type ProcedureMetrics struct {
 	_ struct{}
 }
 
+// TableMetadataCollection configures the collection of table structure
+// inventory (db.server.table_metadata). Structure changes rarely, so this runs on its
+// own, slower interval, decoupled from the main metrics scrape interval.
+type TableMetadataCollection struct {
+	// CollectionInterval is the time between full collections. It must not be negative;
+	// 0 collects on every scrape.
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// MaxTables caps the number of tables reported per database in one collection (per
+	// pluggable database on a CDB root). Must be greater than 0 when the event is enabled.
+	MaxTables uint `mapstructure:"max_tables"`
+	// QueryTimeout bounds each metadata query. Must be greater than 0 when the event is enabled.
+	QueryTimeout time.Duration `mapstructure:"query_timeout"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
+}
+
+// ViewMetadataCollection configures the collection of view structure inventory
+// (db.server.view_metadata).
+type ViewMetadataCollection struct {
+	// CollectionInterval is the time between full collections. It must not be negative;
+	// 0 collects on every scrape.
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// MaxViews caps the number of views reported per database in one collection (per
+	// pluggable database on a CDB root). Must be greater than 0 when the event is enabled.
+	MaxViews uint `mapstructure:"max_views"`
+	// QueryTimeout bounds each metadata query. Must be greater than 0 when the event is enabled.
+	QueryTimeout time.Duration `mapstructure:"query_timeout"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
+}
+
 type Config struct {
 	DataSource           configopaque.String            `mapstructure:"datasource"`
 	Endpoint             string                         `mapstructure:"endpoint"`
@@ -151,6 +192,10 @@ type Config struct {
 	QuerySample        QuerySample        `mapstructure:"query_sample_collection"`
 	SessionWaitEvent   SessionWaitEvent   `mapstructure:"session_wait_event_collection"`
 	ProcedureMetrics   ProcedureMetrics   `mapstructure:"top_procedure_collection"`
+	// TableMetadataCollection configures the table structure inventory event.
+	TableMetadataCollection TableMetadataCollection `mapstructure:"table_metadata_collection"`
+	// ViewMetadataCollection configures the view structure inventory event.
+	ViewMetadataCollection ViewMetadataCollection `mapstructure:"view_metadata_collection"`
 }
 
 func (c Config) Validate() error {
@@ -251,6 +296,31 @@ func (c Config) Validate() error {
 			allErrs = multierr.Append(allErrs, errTopProcedureCount)
 		}
 	}
+
+	if c.TableMetadataCollection.CollectionInterval < 0 {
+		allErrs = multierr.Append(allErrs, errTableMetadataInterval)
+	}
+	if c.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled {
+		if c.TableMetadataCollection.MaxTables < 1 {
+			allErrs = multierr.Append(allErrs, errTableMetadataMaxTables)
+		}
+		if c.TableMetadataCollection.QueryTimeout <= 0 {
+			allErrs = multierr.Append(allErrs, errTableMetadataQueryTimeout)
+		}
+	}
+
+	if c.ViewMetadataCollection.CollectionInterval < 0 {
+		allErrs = multierr.Append(allErrs, errViewMetadataInterval)
+	}
+	if c.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled {
+		if c.ViewMetadataCollection.MaxViews < 1 {
+			allErrs = multierr.Append(allErrs, errViewMetadataMaxViews)
+		}
+		if c.ViewMetadataCollection.QueryTimeout <= 0 {
+			allErrs = multierr.Append(allErrs, errViewMetadataQueryTimeout)
+		}
+	}
+
 	return allErrs
 }
 

@@ -12,6 +12,14 @@ oracledb:
   top_procedure_collection:
     max_procedure_sample_count: 555
     top_procedure_count: 111
+  table_metadata_collection:
+    collection_interval: 15m
+    max_tables: 7
+    query_timeout: 9s
+  view_metadata_collection:
+    collection_interval: 20m
+    max_views: 8
+    query_timeout: 11s
   metrics:
     oracledb.exchange_deadlocks:
       enabled: false
