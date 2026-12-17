@@ -12,3 +12,15 @@ mysql/default_tls:
   collection_interval: 10s
   tls: # specified, but use default values
     server_name_override: localhost
+mysql/metadata:
+  endpoint: localhost:3306
+  username: otel
+  password: ${env:MYSQL_PASSWORD}
+  table_metadata_collection:
+    collection_interval: 5m
+    max_tables: 50
+    query_timeout: 20s
+  view_metadata_collection:
+    collection_interval: 15m
+    max_views: 70
+    query_timeout: 30s

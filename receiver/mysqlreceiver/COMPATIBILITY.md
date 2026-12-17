@@ -12,6 +12,9 @@ This document lists every version-gated capability in the MySQL receiver. Versio
 | `supportsInnodbRedoLogStats()` | MySQL 8.0.11+ | InnoDB redo-log LSN and checkpoint-age metrics are not emitted |
 | `requiresBackupAdminForInnodbRedoLogStats()` | MySQL 8.0.11-8.0.29 | MySQL 8.0.30+ does not require `BACKUP_ADMIN` for InnoDB redo-log LSN and checkpoint-age metrics |
 | `supportsDataLockWaits()` | MySQL 8.0.14+; never MariaDB | Blocking is reported as not measured: `mysql.blocking.blocker.details` is an empty string, `mysql.blocking.blocker.count` is `0`, and the lock-detail attributes are empty strings. Idle sessions holding a lock are not sampled. See [Blocking sessions](#blocking-sessions) |
+| `supportsJSONAggregation()` | MySQL 8.0.0+; never MariaDB | `db.server.table_metadata` and `db.server.view_metadata` are skipped with a warning, without an error |
+| `supportsIndexExpression()` | MySQL 8.0.13+; never MariaDB | The indexed `expression` of a functional index is not reported |
+| `needsHiddenViewDefinitionFallback()` | MySQL below 8.0.24 | View definitions that come back empty are read through a fallback command, at most one per reported view |
 
 ## InnoDB Redo-Log Metrics
 

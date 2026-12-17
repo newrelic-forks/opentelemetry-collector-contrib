@@ -5,11 +5,13 @@ package mysqlreceiver
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,8 +19,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	// registers the mysql driver for TestFetchDBVersionTimeout
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	version "github.com/hashicorp/go-version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1096,6 +1097,603 @@ func TestDBVersionHelperMethods(t *testing.T) {
 	})
 }
 
+func TestSupportsJSONAggregation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v    dbVersion
+		want bool
+	}{
+		{"MySQL 5.7.44", dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "5.7.44")}, false},
+		{"MySQL 8.0.0", dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "8.0.0")}, true},
+		{"MySQL 8.0.45", dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "8.0.45")}, true},
+		{"MySQL 8.4.8", dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "8.4.8")}, true},
+		{"MySQL 9.0.0", dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "9.0.0")}, true},
+		{"MariaDB 10.11.6", dbVersion{product: dbProductMariaDB, version: mustParseVersion(t, "10.11.6")}, false},
+		{"MariaDB 11.4.0", dbVersion{product: dbProductMariaDB, version: mustParseVersion(t, "11.4.0")}, false},
+		{"zero value", dbVersion{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.v.supportsJSONAggregation())
+		})
+	}
+}
+
+func TestMaxExecutionTimeHint(t *testing.T) {
+	assert.Equal(t, "/*+ MAX_EXECUTION_TIME(60000) */", maxExecutionTimeHint(60*time.Second))
+	assert.Equal(t, "/*+ MAX_EXECUTION_TIME(1) */", maxExecutionTimeHint(time.Nanosecond))
+	assert.Equal(t, "/*+ MAX_EXECUTION_TIME(1500) */", maxExecutionTimeHint(1500*time.Millisecond))
+}
+
+// newCapturingDB returns a mock database that accepts any statement and records the
+// statement text, so tests can assert on the SQL without matching it as a regexp.
+func newCapturingDB(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *[]string) {
+	t.Helper()
+	var captured []string
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+		captured = append(captured, actual)
+		return nil
+	})))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db, mock, &captured
+}
+
+var (
+	tableMetadataTestColumns = []string{
+		"TABLE_NAME", "ENGINE", "ROW_FORMAT", "create_epoch",
+		"columns", "indexes", "foreign_keys", "partitions",
+	}
+	viewMetadataTestColumns = []string{"TABLE_NAME", "VIEW_DEFINITION", "is_updatable", "columns"}
+)
+
+const testMetadataTimeout = 60 * time.Second
+
+func mysql80Client(t *testing.T, db *sql.DB) *mySQLClient {
+	t.Helper()
+	return &mySQLClient{client: db, dbVersion: dbVersion{product: dbProductMySQL, version: mustParseVersion(t, "8.0.20")}}
+}
+
+func TestListMetadataSchemasExcludesSystemSchemasAndOrders(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("a").AddRow("b"))
+
+	got, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, got)
+
+	require.Len(t, *captured, 1)
+	query := (*captured)[0]
+	for _, system := range []string{"'sys'", "'mysql'", "'performance_schema'", "'information_schema'"} {
+		assert.Contains(t, query, system)
+	}
+	assert.Contains(t, query, "ORDER BY SCHEMA_NAME")
+	assert.Contains(t, query, "MAX_EXECUTION_TIME(60000)")
+}
+
+func TestListMetadataSchemasEmpty(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}))
+
+	got, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestListMetadataSchemasSkipsNullName(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("a").AddRow(nil).AddRow("c"))
+
+	got, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "c"}, got)
+}
+
+func TestListMetadataSchemasQueryError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnError(errors.New("boom"))
+
+	_, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.ErrorContains(t, err, "boom")
+}
+
+func TestListMetadataSchemasScanError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"a", "b"}).AddRow("x", "y"))
+
+	_, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.Error(t, err)
+}
+
+func TestListMetadataSchemasRowsError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("a").RowError(0, errors.New("row broke")))
+
+	_, err := mysql80Client(t, db).listMetadataSchemas(t.Context(), testMetadataTimeout)
+	require.ErrorContains(t, err, "row broke")
+}
+
+func TestListMetadataSchemasCancelledContext(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := mysql80Client(t, db).listMetadataSchemas(ctx, testMetadataTimeout)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, mock.ExpectationsWereMet(), "no query may be issued on a cancelled context")
+}
+
+func TestGetTableMetadataBindsSchemaAndLimit(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").
+		WithArgs("shop", int64(301), "shop", "shop", "shop", "shop", "shop").
+		WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns))
+
+	got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 301, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	query := (*captured)[0]
+	assert.Equal(t, 6, strings.Count(query, "TABLE_SCHEMA = ?"), "the CTE, the four aggregations and the outer query are scoped to the schema")
+	assert.Contains(t, query, "ORDER BY TABLE_NAME\n    LIMIT ?")
+	assert.Contains(t, query, "ORDER BY t.TABLE_NAME")
+	assert.Equal(t, 5, strings.Count(query, "JOIN selected s ON s.TABLE_NAME"), "the outer query and each of the four aggregations are bounded by the selected tables")
+}
+
+func TestGetTableMetadataAppliesTimeoutHintAfterWith(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns))
+
+	_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	assert.Contains(t, (*captured)[0], ")\nSELECT /*+ MAX_EXECUTION_TIME(60000) */")
+}
+
+func TestGetTableMetadataIncludesIndexExpressionOnlyWhenAsked(t *testing.T) {
+	for _, include := range []bool{true, false} {
+		t.Run(strconv.FormatBool(include), func(t *testing.T) {
+			db, mock, captured := newCapturingDB(t)
+			mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns))
+
+			_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{
+				limit: 10, queryTimeout: testMetadataTimeout, includeIndexExpression: include,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, include, strings.Contains((*captured)[0], "'expression', EXPRESSION"))
+		})
+	}
+}
+
+func TestGetTableMetadataSuccess(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+		AddRow("orders", "InnoDB", "Dynamic", int64(1767225600),
+			`[{"name":"id"}]`, `[{"name":"PRIMARY"}]`, `[{"name":"fk"}]`, `[{"name":"p0"}]`))
+
+	got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.Equal(t, []tableMetadataRow{{
+		schemaName: "shop", tableName: "orders", engine: "InnoDB", rowFormat: "Dynamic",
+		createTime: "2026-01-01T00:00:00Z",
+		columns:    `[{"name":"id"}]`, indexes: `[{"name":"PRIMARY"}]`, foreignKeys: `[{"name":"fk"}]`, partitions: `[{"name":"p0"}]`,
+	}}, got)
+}
+
+func TestGetTableMetadataNullColumnsAreEmpty(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+		AddRow("orders", nil, nil, nil, nil, nil, nil, nil))
+
+	got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.Equal(t, []tableMetadataRow{{
+		schemaName: "shop", tableName: "orders", columns: "[]", indexes: "[]", foreignKeys: "[]", partitions: "[]",
+	}}, got)
+}
+
+func TestGetTableMetadataCreateTimeIsISO8601UTC(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+		AddRow("orders", "InnoDB", "Dynamic", int64(1798761599), "[]", "[]", "[]", "[]"))
+
+	got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "2026-12-31T23:59:59Z", got[0].createTime)
+}
+
+func TestGetTableMetadataScanError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+		AddRow("orders", "InnoDB", "Dynamic", "not a number", "[]", "[]", "[]", "[]"))
+
+	_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.Error(t, err)
+}
+
+func TestGetTableMetadataQueryError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnError(&mysql.MySQLError{Number: 1142, Message: "denied"})
+
+	_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	var mysqlErr *mysql.MySQLError
+	require.ErrorAs(t, err, &mysqlErr)
+	assert.Equal(t, uint16(1142), mysqlErr.Number)
+}
+
+func TestGetTableMetadataRowsError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+		AddRow("orders", "InnoDB", "Dynamic", int64(1), "[]", "[]", "[]", "[]").
+		RowError(0, errors.New("row broke")))
+
+	got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorContains(t, err, "row broke")
+	assert.Nil(t, got, "rows of a failed schema are discarded")
+}
+
+func TestGetTableMetadataCancelledContext(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := mysql80Client(t, db).getTableMetadata(ctx, "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTableMetadataDeadlineExceededIsReturned(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnError(context.DeadlineExceeded)
+
+	_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestGetViewMetadataBindsSchemaAndLimit(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").
+		WithArgs("shop", int64(1001), "shop", "shop").
+		WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 1001, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	query := (*captured)[0]
+	assert.Equal(t, 3, strings.Count(query, "TABLE_SCHEMA = ?"))
+	assert.Contains(t, query, "ORDER BY v.TABLE_NAME")
+	assert.Contains(t, query, ")\nSELECT /*+ MAX_EXECUTION_TIME(60000) */")
+	assert.Equal(t, 2, strings.Count(query, "JOIN selected s ON s.TABLE_NAME"), "the outer query and the column aggregation are bounded by the selected views")
+}
+
+func TestGetViewMetadataSuccess(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).
+		AddRow("v1", "select 1", true, `[{"name":"a"}]`))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.Equal(t, []viewMetadataRow{{schemaName: "shop", viewName: "v1", definition: "select 1", isUpdatable: true, columns: `[{"name":"a"}]`}}, got)
+}
+
+func TestGetViewMetadataNullsAreEmpty(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).AddRow("v1", nil, nil, nil))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.Equal(t, []viewMetadataRow{{schemaName: "shop", viewName: "v1", columns: "[]"}}, got)
+}
+
+func TestGetViewMetadataScanError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).AddRow("v1", "select 1", "maybe", "[]"))
+
+	_, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.Error(t, err)
+}
+
+func TestGetViewMetadataQueryError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnError(errors.New("boom"))
+
+	_, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorContains(t, err, "boom")
+}
+
+func TestGetViewMetadataRowsError(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).
+		AddRow("v1", "select 1", true, "[]").RowError(0, errors.New("row broke")))
+
+	_, err := mysql80Client(t, db).getViewMetadata(t.Context(), "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorContains(t, err, "row broke")
+}
+
+func TestGetViewMetadataCancelledContext(t *testing.T) {
+	db, mock, _ := newCapturingDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := mysql80Client(t, db).getViewMetadata(ctx, "shop", viewMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+var showCreateViewColumns = []string{"View", "Create View", "character_set_client", "collation_connection"}
+
+func hiddenViewsQuery(mock sqlmock.Sqlmock, views ...string) {
+	rows := sqlmock.NewRows(viewMetadataTestColumns)
+	for _, v := range views {
+		rows.AddRow(v, "", false, "[]")
+	}
+	mock.ExpectQuery("information_schema.VIEWS").WillReturnRows(rows)
+}
+
+func fallbackOpts() viewMetadataOptions {
+	return viewMetadataOptions{limit: 100, queryTimeout: testMetadataTimeout, readHiddenDefinitions: true}
+}
+
+// MySQL before 8.0.24 returns an empty VIEW_DEFINITION to any user other than the
+// view's definer, even with SHOW VIEW. The fallback reads SHOW CREATE VIEW instead.
+func TestGetViewMetadataFallsBackToShowCreateViewWhenDefinitionHidden(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "hidden_view")
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`hidden_view`")).
+		WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+			AddRow("hidden_view", "CREATE ALGORITHM=UNDEFINED VIEW `testdb`.`hidden_view` AS select `id` from `t`", "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, got, 1)
+	assert.Equal(t, "select `id` from `t`", got[0].definition)
+}
+
+func TestGetViewMetadataNoFallbackWhenOptionOff(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "empty_view")
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", viewMetadataOptions{limit: 100, queryTimeout: testMetadataTimeout})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "no SHOW CREATE VIEW may be issued when the fallback is off")
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].definition)
+}
+
+func TestGetViewMetadataNoFallbackWhenDefinitionAlreadyPresent(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	mock.ExpectQuery("information_schema.VIEWS").
+		WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).AddRow("visible_view", "select 1", false, "[]"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, got, 1)
+	assert.Equal(t, "select 1", got[0].definition)
+}
+
+// Once SHOW VIEW is denied for one view, every other SHOW CREATE VIEW would fail the same
+// way, so the fallback stops and reports the denial. MySQL reports 1142 for a table-level
+// and 1227 for a privilege-level denial.
+func TestGetViewMetadataStopsFallbackOnceAccessDenied(t *testing.T) {
+	for _, number := range []uint16{1142, 1227} {
+		t.Run(strconv.Itoa(int(number)), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+
+			hiddenViewsQuery(mock, "view_one", "view_two", "view_three")
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`view_one`")).
+				WillReturnError(&mysql.MySQLError{Number: number, Message: "denied"})
+
+			got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+			require.NoError(t, mock.ExpectationsWereMet(), "no further SHOW CREATE VIEW once denied")
+			require.Error(t, err)
+			assert.ErrorContains(t, err, `view "view_one"`)
+			mysqlErr, ok := errors.AsType[*mysql.MySQLError](err)
+			require.True(t, ok)
+			assert.Equal(t, number, mysqlErr.Number)
+			require.Len(t, got, 3, "the rows come back with the error")
+			for _, r := range got {
+				assert.Empty(t, r.definition)
+			}
+		})
+	}
+}
+
+// Any other failure skips that view, keeps reading the rest, and is reported with the view.
+func TestGetViewMetadataFallbackReportsOtherErrorsAndContinues(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "view_one", "view_two", "view_three")
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`view_one`")).WillReturnError(errors.New("transient"))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`view_two`")).
+		WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+			AddRow("view_two", "CREATE VIEW `testdb`.`view_two` AS select 2", "utf8mb4", "utf8mb4_general_ci"))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`view_three`")).WillReturnError(errors.New("again"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Error(t, err)
+	defErr, ok := errors.AsType[*viewDefinitionsError](err)
+	require.True(t, ok)
+	assert.Equal(t, []string{"view_one", "view_three"}, defErr.views)
+	assert.ErrorContains(t, err, `view "view_one"`)
+	require.Len(t, got, 3)
+	assert.Empty(t, got[0].definition)
+	assert.Equal(t, "select 2", got[1].definition)
+}
+
+// The extra row fetched to detect truncation is never reported, so it must not cost a
+// SHOW CREATE VIEW statement.
+func TestGetViewMetadataFallbackSkipsRowsBeyondReportLimit(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataTestColumns).
+		AddRow("v1", "", false, "[]").AddRow("v2", "", false, "[]").AddRow("v3", "", false, "[]"))
+	for _, name := range []string{"v1", "v2"} {
+		mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+			AddRow(name, "CREATE VIEW `testdb`.`"+name+"` AS select 1", "utf8mb4", "utf8mb4_general_ci"))
+	}
+
+	opts := fallbackOpts()
+	opts.limit = 3
+	opts.reportLimit = 2
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", opts)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	showStatements := 0
+	for _, q := range *captured {
+		if strings.HasPrefix(q, "SHOW CREATE VIEW") {
+			showStatements++
+		}
+	}
+	assert.Equal(t, 2, showStatements, "only the two reported views are read")
+	require.Len(t, got, 3)
+	assert.Equal(t, "select 1", got[0].definition)
+	assert.Equal(t, "select 1", got[1].definition)
+	assert.Empty(t, got[2].definition, "the extra row is left untouched")
+}
+
+// A view or schema name containing a backtick must be doubled in the SHOW CREATE VIEW
+// statement, which has no bind parameters for identifiers.
+func TestGetViewMetadataEscapesBacktickInIdentifier(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "odd`name")
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE VIEW `testdb`.`odd``name`")).
+		WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+			AddRow("odd`name", "CREATE VIEW `testdb`.`odd``name` AS select 1", "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	assert.Equal(t, "select 1", got[0].definition)
+}
+
+func TestGetViewMetadataFallbackParsesUnqualifiedOutput(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "v")
+	mock.ExpectQuery("SHOW CREATE VIEW").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+		AddRow("v", "CREATE VIEW `v` AS select 1", "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	assert.Equal(t, "select 1", got[0].definition)
+}
+
+// A view named "a AS b" must not cut the body short at the first AS in the statement.
+func TestGetViewMetadataFallbackIgnoresASInsideViewName(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "a AS b")
+	mock.ExpectQuery("SHOW CREATE VIEW").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+		AddRow("a AS b", "CREATE ALGORITHM=UNDEFINED DEFINER=`x AS y`@`%` VIEW `testdb`.`a AS b` AS select 1 AS `one`", "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	assert.Equal(t, "select 1 AS `one`", got[0].definition)
+}
+
+func TestGetViewMetadataFallbackMarkerNotFoundLeavesDefinitionEmpty(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "v")
+	mock.ExpectQuery("SHOW CREATE VIEW").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+		AddRow("v", "something unexpected", "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	assert.Empty(t, got[0].definition)
+}
+
+func TestGetViewMetadataFallbackNullCreateViewLeavesDefinitionEmpty(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "v")
+	mock.ExpectQuery("SHOW CREATE VIEW").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+		AddRow("v", nil, "utf8mb4", "utf8mb4_general_ci"))
+
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", fallbackOpts())
+	require.NoError(t, err)
+	assert.Empty(t, got[0].definition)
+}
+
+// The fallback runs once per returned row, so it is bounded by the row limit.
+func TestGetViewMetadataFallbackIsBoundedByRows(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	hiddenViewsQuery(mock, "v1", "v2")
+	for _, name := range []string{"v1", "v2"} {
+		mock.ExpectQuery("SHOW CREATE VIEW").WillReturnRows(sqlmock.NewRows(showCreateViewColumns).
+			AddRow(name, "CREATE VIEW `testdb`.`"+name+"` AS select 1", "utf8mb4", "utf8mb4_general_ci"))
+	}
+
+	opts := fallbackOpts()
+	opts.limit = 2
+	got, err := mysql80Client(t, db).getViewMetadata(t.Context(), "testdb", opts)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet(), "exactly one SHOW CREATE VIEW per returned view")
+	assert.Len(t, got, 2)
+}
+
+// When the context has ended, the fallback stops with the context error and issues no
+// further statement; the definitions stay empty.
+func TestFillHiddenViewDefinitionsStopsWhenContextEnds(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer cancelExpired()
+
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want error
+	}{
+		"cancelled": {cancelled, context.Canceled},
+		"deadline":  {expired, context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+
+			rows := []viewMetadataRow{{schemaName: "testdb", viewName: "v1"}, {schemaName: "testdb", viewName: "v2"}}
+			err = mysql80Client(t, db).fillHiddenViewDefinitions(tc.ctx, rows, testMetadataTimeout)
+			require.ErrorIs(t, err, tc.want)
+			require.NoError(t, mock.ExpectationsWereMet(), "no statement may be issued once the context ended")
+			assert.Empty(t, rows[0].definition)
+			assert.Empty(t, rows[1].definition)
+		})
+	}
+}
+
 // TestIndexIoWaitsQueryColumnOrder guards against the mismatch fixed for index io_waits metrics:
 // getIndexIoWaitsStats scans columns positionally into countDelete, countFetch, countInsert,
 // countUpdate (and the matching time fields), so indexIoWaitsQuery must list the COUNT_ and
@@ -1217,4 +1815,61 @@ func TestGetTopQueriesSkipsBadRows(t *testing.T) {
 	require.Len(t, queries, 2, "the two good rows must still be returned")
 	assert.Equal(t, "db1", queries[0].schemaName)
 	assert.Equal(t, "db3", queries[1].schemaName)
+}
+
+func TestMaxExecutionTimeHintOmittedWithoutTimeout(t *testing.T) {
+	assert.Empty(t, maxExecutionTimeHint(0))
+	assert.Empty(t, maxExecutionTimeHint(-time.Second))
+}
+
+func TestMetadataQueryContextHasNoDeadlineWithoutTimeout(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Second} {
+		ctx, cancel := metadataQueryContext(t.Context(), d)
+		_, hasDeadline := ctx.Deadline()
+		cancel()
+		assert.False(t, hasDeadline, "timeout %v", d)
+	}
+	ctx, cancel := metadataQueryContext(t.Context(), time.Second)
+	defer cancel()
+	_, hasDeadline := ctx.Deadline()
+	assert.True(t, hasDeadline)
+}
+
+func TestGetTableMetadataWithoutTimeoutHasNoHint(t *testing.T) {
+	db, mock, captured := newCapturingDB(t)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns))
+
+	_, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10})
+	require.NoError(t, err)
+	assert.NotContains(t, (*captured)[0], "MAX_EXECUTION_TIME")
+}
+
+// create_time is formatted in UTC whatever the process time zone is.
+func TestGetTableMetadataCreateTimeIsUTCInAnyLocalZone(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	t.Setenv("TZ", "America/New_York")
+	previous := time.Local
+	time.Local = zone
+	t.Cleanup(func() { time.Local = previous })
+
+	for name, tc := range map[string]struct {
+		epoch any
+		want  string
+	}{
+		"zero epoch": {int64(0), "1970-01-01T00:00:00Z"},
+		"null":       {nil, ""},
+		"ordinary":   {int64(1767225600), "2026-01-01T00:00:00Z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, mock, _ := newCapturingDB(t)
+			mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataTestColumns).
+				AddRow("orders", "InnoDB", "Dynamic", tc.epoch, "[]", "[]", "[]", "[]"))
+
+			got, err := mysql80Client(t, db).getTableMetadata(t.Context(), "shop", tableMetadataOptions{limit: 10, queryTimeout: testMetadataTimeout})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.want, got[0].createTime)
+		})
+	}
 }

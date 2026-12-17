@@ -262,6 +262,28 @@ attributes:
   mysql.session.status:
     description: Simplified session status, either 'waiting', 'running', 'idle_blocker' or 'other'. 'idle_blocker' marks a session that is idle itself but holds a row lock another session is waiting on; such sessions are sampled only so the blocker can be identified, and are not executing work.
     type: string
+  # Table and view metadata
+  mysql.table.columns:
+    description: The columns of the table or view, each with name, column_type, nullable, and ordinal_position. Table columns also carry default, key, and extra.
+    type: slice
+  mysql.table.create_time:
+    description: ISO 8601 timestamp of when the table was created.
+    type: string
+  mysql.table.engine:
+    description: The storage engine for the table (e.g. InnoDB, MyISAM).
+    type: string
+  mysql.table.foreign_keys:
+    description: The foreign keys defined on the table, each with name, column_names, referenced_table_schema, referenced_table_name, referenced_column_names, update_rule, and delete_rule.
+    type: slice
+  mysql.table.indexes:
+    description: The indexes defined on the table, each with name, uniqueness, type, columns, and cardinality.
+    type: slice
+  mysql.table.partitions:
+    description: The partitions defined on the table, if any, with their method and expression.
+    type: slice
+  mysql.table.row_format:
+    description: The physical storage format of table rows (e.g. Dynamic, Compact).
+    type: string
   mysql.threads.processlist_command:
     description: The type of command the thread is executing on behalf of the client for foreground threads, or `Sleep` if the session is idle.
     type: string
@@ -271,6 +293,12 @@ attributes:
   mysql.threads.thread_id:
     description: The unique identifier for the thread executing the statement.
     type: int
+  mysql.view.definition:
+    description: The view's defining SELECT statement.
+    type: string
+  mysql.view.is_updatable:
+    description: Whether the view supports UPDATE/DELETE/INSERT directly against it.
+    type: bool
   mysql.wait_event.name:
     description: Detailed wait breakdown -- the wait event name with its category segment stripped (e.g. 'table/sql/handler', 'mutex/innodb/checkpoint_state'), or 'CPU'/'User sleep'/'other' when not actually waiting. Paired with mysql.wait_event.type. Distinct from mysql.wait_type, which reports the raw, unprocessed event name and is unchanged.
     type: string
@@ -425,6 +453,21 @@ events:
       - mysql.blocking.object.name
       - mysql.events_statements_current.event_id
 
+  db.server.table_metadata:
+    enabled: false
+    description: Structural inventory of a table, including its columns, indexes, foreign keys, partitions, and engine. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - mysql.table.columns
+      - mysql.table.create_time
+      - mysql.table.engine
+      - mysql.table.foreign_keys
+      - mysql.table.indexes
+      - mysql.table.partitions
+      - mysql.table.row_format
+      - table_name
+
   db.server.top_query:
     enabled: false
     description: |
@@ -441,6 +484,17 @@ events:
       - mysql.events_statements_summary_by_digest.sum_timer_wait
       - mysql.events_statements_summary_by_digest.examined_rows
       - mysql.events_statements_summary_by_digest.returned_rows
+
+  db.server.view_metadata:
+    enabled: false
+    description: Structural inventory of a view, including its columns, SQL definition, and updatability. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - mysql.table.columns
+      - mysql.view.definition
+      - mysql.view.is_updatable
+      - table_name
 
 metrics:
   mysql.buffer_pool.data_pages:

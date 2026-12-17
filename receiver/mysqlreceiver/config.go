@@ -5,6 +5,7 @@ package mysqlreceiver // import "github.com/open-telemetry/opentelemetry-collect
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -52,7 +53,11 @@ type Config struct {
 	StatementEvents       StatementEventsConfig          `mapstructure:"statement_events"`
 	TopQueryCollection    TopQueryCollection             `mapstructure:"top_query_collection"`
 	QuerySampleCollection QuerySampleCollection          `mapstructure:"query_sample_collection"`
-	DBAuth                configdbauth.ID                `mapstructure:"db_auth,omitempty"`
+	// TableMetadataCollection configures the table structure inventory event.
+	TableMetadataCollection TableMetadataCollection `mapstructure:"table_metadata_collection"`
+	// ViewMetadataCollection configures the view structure inventory event.
+	ViewMetadataCollection ViewMetadataCollection `mapstructure:"view_metadata_collection"`
+	DBAuth                 configdbauth.ID        `mapstructure:"db_auth,omitempty"`
 }
 
 type TopQueryCollection struct {
@@ -67,6 +72,35 @@ type TopQueryCollection struct {
 }
 type QuerySampleCollection struct {
 	MaxRowsPerQuery uint64 `mapstructure:"max_rows_per_query"`
+
+	_ struct{}
+}
+
+// TableMetadataCollection configures the collection of table structure
+// inventory (db.server.table_metadata). Structure changes rarely, so this runs on its
+// own, slower interval, decoupled from the main metrics scrape interval.
+type TableMetadataCollection struct {
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// MaxTables caps the number of tables reported per schema on each poll, to bound
+	// worst-case payload size. Must be greater than 0 when the event is enabled.
+	MaxTables uint `mapstructure:"max_tables"`
+	// QueryTimeout bounds each metadata query. Must be greater than 0 when the event
+	// is enabled.
+	QueryTimeout time.Duration `mapstructure:"query_timeout"`
+
+	_ struct{}
+}
+
+// ViewMetadataCollection configures the collection of view structure inventory
+// (db.server.view_metadata).
+type ViewMetadataCollection struct {
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// MaxViews caps the number of views reported per schema on each poll. Must be
+	// greater than 0 when the event is enabled.
+	MaxViews uint `mapstructure:"max_views"`
+	// QueryTimeout bounds each metadata query. Must be greater than 0 when the event
+	// is enabled.
+	QueryTimeout time.Duration `mapstructure:"query_timeout"`
 
 	_ struct{}
 }
@@ -121,7 +155,36 @@ func (cfg *Config) Validate() error {
 		err = multierr.Append(err, errors.New(ErrQueryPlanWithoutSource))
 	}
 
+	if cfg.TableMetadataCollection.CollectionInterval < 0 {
+		err = multierr.Append(err, errors.New("`table_metadata_collection.collection_interval` must not be less than 0"))
+	}
+	if events.DbServerTableMetadata.Enabled && cfg.TableMetadataCollection.MaxTables < 1 {
+		err = multierr.Append(err, errors.New("`table_metadata_collection.max_tables` must be greater than 0"))
+	}
+	err = multierr.Append(err, validateMetadataTimeout("table_metadata_collection", cfg.TableMetadataCollection.QueryTimeout, events.DbServerTableMetadata.Enabled))
+
+	if cfg.ViewMetadataCollection.CollectionInterval < 0 {
+		err = multierr.Append(err, errors.New("`view_metadata_collection.collection_interval` must not be less than 0"))
+	}
+	if events.DbServerViewMetadata.Enabled && cfg.ViewMetadataCollection.MaxViews < 1 {
+		err = multierr.Append(err, errors.New("`view_metadata_collection.max_views` must be greater than 0"))
+	}
+	err = multierr.Append(err, validateMetadataTimeout("view_metadata_collection", cfg.ViewMetadataCollection.QueryTimeout, events.DbServerViewMetadata.Enabled))
+
 	return err
+}
+
+// validateMetadataTimeout rejects a negative query_timeout always, and zero when the
+// matching event is enabled, since an unbounded inventory query is what the timeout
+// exists to prevent.
+func validateMetadataTimeout(block string, timeout time.Duration, enabled bool) error {
+	switch {
+	case timeout < 0:
+		return fmt.Errorf("`%s.query_timeout` must not be less than 0", block)
+	case enabled && timeout == 0:
+		return fmt.Errorf("`%s.query_timeout` must be greater than 0", block)
+	}
+	return nil
 }
 
 func (cfg *Config) resolveCredentialProvider(extensions map[component.ID]component.Component) (dbauth.Provider, error) {
