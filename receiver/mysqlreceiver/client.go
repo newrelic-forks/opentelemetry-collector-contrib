@@ -18,8 +18,7 @@ import (
 	"text/template"
 	"time"
 
-	// registers the mysql driver
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/hashicorp/go-version"
 	"go.opentelemetry.io/collector/component"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -107,6 +106,53 @@ func (v dbVersion) supportsQuerySampleText() bool {
 	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLQuerySampleTextVersion)
 }
 
+// minMySQLIndexExpressionVersion is MySQL's floor for information_schema.STATISTICS.EXPRESSION,
+// which reports the indexed expression for a functional index. Functional indexes can't be
+// created before 8.0.13, so the column doesn't exist until then -- not just "8.0+", which
+// literally includes 8.0.0 through 8.0.12. MariaDB has no EXPRESSION column at any version.
+var minMySQLIndexExpressionVersion = version.Must(version.NewVersion("8.0.13"))
+
+// supportsIndexExpression reports whether information_schema.STATISTICS has an EXPRESSION
+// column (MySQL 8.0.13+). Absent on MySQL <8.0.13 and all MariaDB versions.
+func (v dbVersion) supportsIndexExpression() bool {
+	if !v.isValid() {
+		return false
+	}
+	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLIndexExpressionVersion)
+}
+
+// minMySQLMetadataVersion is the floor for the table and view metadata queries, which
+// aggregate with JSON_ARRAYAGG and a common table expression.
+var minMySQLMetadataVersion = version.Must(version.NewVersion("8.0.0"))
+
+// supportsJSONAggregation reports whether the table and view metadata queries can run:
+// MySQL 8.0.0 and later. Stricter than the first release with JSON_ARRAYAGG on purpose,
+// and never true for MariaDB.
+func (v dbVersion) supportsJSONAggregation() bool {
+	if !v.isValid() {
+		return false
+	}
+	return v.product == dbProductMySQL && !v.version.LessThan(minMySQLMetadataVersion)
+}
+
+// minMySQLHiddenViewDefinitionFixVersion is the MySQL version at which a non-definer user
+// with SHOW VIEW correctly sees information_schema.VIEWS.VIEW_DEFINITION. Below this
+// version, MySQL silently returns an empty VIEW_DEFINITION for any user other than the
+// view's original definer, even with SHOW VIEW granted -- a MySQL bug, not a permissions
+// gap. MariaDB never had this bug: it returns the real definition to any user who can see
+// the view, at every version.
+var minMySQLHiddenViewDefinitionFixVersion = version.Must(version.NewVersion("8.0.24"))
+
+// needsHiddenViewDefinitionFallback reports whether this server can hit the pre-8.0.24
+// definer-only VIEW_DEFINITION bug, meaning a SHOW CREATE VIEW fallback may be needed when
+// VIEW_DEFINITION comes back empty. False on MariaDB (never affected) and MySQL 8.0.24+.
+func (v dbVersion) needsHiddenViewDefinitionFallback() bool {
+	if !v.isValid() {
+		return false
+	}
+	return v.product == dbProductMySQL && v.version.LessThan(minMySQLHiddenViewDefinitionFixVersion)
+}
+
 // supportsReplicaStatus reports whether the server uses SHOW REPLICA STATUS
 // (MySQL 8.0.22+). Older MySQL versions and all MariaDB versions use the
 // deprecated SHOW SLAVE STATUS syntax.
@@ -191,6 +237,9 @@ type client interface {
 	getActiveSessionCount() (int64, error)
 	getInnodbRedoLogStatsFromLogStatus() (innodbRedoLogStats, error)
 	getTableStats() ([]tableStats, error)
+	listMetadataSchemas(ctx context.Context, queryTimeout time.Duration) ([]string, error)
+	getTableMetadata(ctx context.Context, schema string, opts tableMetadataOptions) ([]tableMetadataRow, error)
+	getViewMetadata(ctx context.Context, schema string, opts viewMetadataOptions) ([]viewMetadataRow, error)
 	getAutoIncrementStats() ([]autoIncrementStats, error)
 	getTableIoWaitsStats() ([]tableIoWaitsStats, error)
 	getIndexIoWaitsStats() ([]indexIoWaitsStats, error)
@@ -686,6 +735,424 @@ func (c *mySQLClient) getTableStats() ([]tableStats, error) {
 	}
 
 	return stats, nil
+}
+
+// systemSchemaExclusion is the WHERE clause fragment excluding MySQL's own system
+// schemas from schema enumeration.
+const systemSchemaExclusion = "NOT IN ('sys', 'mysql', 'performance_schema', 'information_schema')"
+
+// metadataClientGrace is added to the server-side query timeout for the client-side
+// deadline, so the server's own timeout fires first and returns a clean error.
+const metadataClientGrace = 5 * time.Second
+
+// maxExecutionTimeHint returns the optimizer hint that makes the server abandon a SELECT
+// after d, with a floor of one millisecond. It is empty when d is not positive, matching
+// metadataQueryContext, which sets no deadline then.
+func maxExecutionTimeHint(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	ms := max(d.Milliseconds(), 1)
+	return "/*+ MAX_EXECUTION_TIME(" + strconv.FormatInt(ms, 10) + ") */"
+}
+
+// metadataQueryContext derives the client-side deadline for one metadata query.
+func metadataQueryContext(ctx context.Context, queryTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if queryTimeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, queryTimeout+metadataClientGrace)
+}
+
+// listMetadataSchemas returns the non-system schemas the connected user can see, ordered
+// by name. SCHEMATA only lists schemas the user holds some privilege on.
+func (c *mySQLClient) listMetadataSchemas(ctx context.Context, queryTimeout time.Duration) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := metadataQueryContext(ctx, queryTimeout)
+	defer cancel()
+
+	// #nosec G202 -- the only concatenated parts are a timeout hint rendered from an integer
+	// and a constant exclusion list; the query has no bind parameters.
+	query := "SELECT " + maxExecutionTimeHint(queryTimeout) + " SCHEMA_NAME FROM information_schema.SCHEMATA " +
+		"WHERE SCHEMA_NAME " + systemSchemaExclusion + " ORDER BY SCHEMA_NAME"
+	rows, err := c.client.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	schemas := []string{}
+	for rows.Next() {
+		var name sql.NullString
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if name.Valid {
+			schemas = append(schemas, name.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return schemas, nil
+}
+
+type tableMetadataRow struct {
+	schemaName  string
+	tableName   string
+	engine      string
+	rowFormat   string
+	createTime  string
+	columns     string
+	indexes     string
+	foreignKeys string
+	partitions  string
+}
+
+// tableMetadataOptions are the per-call settings for getTableMetadata.
+type tableMetadataOptions struct {
+	// limit is the number of rows to fetch; the caller passes the cap plus one to detect truncation.
+	limit        uint64
+	queryTimeout time.Duration
+	// includeIndexExpression must only be true when the server supports it (supportsIndexExpression).
+	includeIndexExpression bool
+}
+
+// indexExpressionSelect selects the JSON_OBJECT entry for a functional index's indexed
+// expression. EXPRESSION only exists in information_schema.STATISTICS on MySQL 8.0.13+,
+// and querying for it on an older server errors with an unknown column, so the query
+// must omit it entirely rather than fall back.
+const indexExpressionSelect = ", 'expression', EXPRESSION"
+
+// getTableMetadata returns a structural inventory of the base tables in one schema, one
+// row per table: engine, row format, create time, and nested
+// columns, indexes, foreign keys and partitions as JSON arrays (MySQL 8.0+). The first
+// opts.limit tables by name are selected before the aggregations, so their cost follows
+// the cap rather than the size of the schema.
+func (c *mySQLClient) getTableMetadata(ctx context.Context, schema string, opts tableMetadataOptions) ([]tableMetadataRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := metadataQueryContext(ctx, opts.queryTimeout)
+	defer cancel()
+
+	expressionSelect := ""
+	if opts.includeIndexExpression {
+		expressionSelect = indexExpressionSelect
+	}
+	// #nosec G202 -- the only concatenated parts are a timeout hint rendered from an integer
+	// and a constant index expression column; the schema and limit are bind parameters.
+	query := `
+WITH selected AS (
+    SELECT TABLE_NAME
+    FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+    ORDER BY TABLE_NAME
+    LIMIT ?
+)
+SELECT ` + maxExecutionTimeHint(opts.queryTimeout) + `
+    t.TABLE_NAME, t.ENGINE, t.ROW_FORMAT, FLOOR(UNIX_TIMESTAMP(t.CREATE_TIME)),
+    COALESCE(c.columns, '[]'), COALESCE(i.indexes, '[]'), COALESCE(fk.foreign_keys, '[]'),
+    COALESCE(p.partitions, '[]')
+FROM information_schema.TABLES t
+JOIN selected s ON s.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN (
+    SELECT x.TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', x.COLUMN_NAME, 'column_type', x.COLUMN_TYPE, 'default', x.COLUMN_DEFAULT,
+            'nullable', x.IS_NULLABLE, 'ordinal_position', x.ORDINAL_POSITION,
+            'key', x.COLUMN_KEY, 'extra', x.EXTRA
+        )) AS columns
+    FROM information_schema.COLUMNS x
+    JOIN selected s ON s.TABLE_NAME = x.TABLE_NAME
+    WHERE x.TABLE_SCHEMA = ?
+    GROUP BY x.TABLE_NAME
+) c ON c.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN (
+    SELECT x.TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', x.INDEX_NAME, 'non_unique', x.NON_UNIQUE, 'index_type', x.INDEX_TYPE,
+            'column_name', x.COLUMN_NAME, 'seq_in_index', x.SEQ_IN_INDEX, 'cardinality', x.CARDINALITY` + expressionSelect + `
+        )) AS indexes
+    FROM information_schema.STATISTICS x
+    JOIN selected s ON s.TABLE_NAME = x.TABLE_NAME
+    WHERE x.TABLE_SCHEMA = ?
+    GROUP BY x.TABLE_NAME
+) i ON i.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN (
+    SELECT kcu.TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', kcu.CONSTRAINT_NAME, 'column_name', kcu.COLUMN_NAME,
+            'referenced_table_schema', kcu.REFERENCED_TABLE_SCHEMA,
+            'referenced_table_name', kcu.REFERENCED_TABLE_NAME,
+            'referenced_column_name', kcu.REFERENCED_COLUMN_NAME,
+            'ordinal_position', kcu.ORDINAL_POSITION,
+            'update_rule', rc.UPDATE_RULE, 'delete_rule', rc.DELETE_RULE
+        )) AS foreign_keys
+    FROM information_schema.KEY_COLUMN_USAGE kcu
+    JOIN selected s ON s.TABLE_NAME = kcu.TABLE_NAME
+    LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+        ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+    WHERE kcu.REFERENCED_TABLE_NAME IS NOT NULL
+      AND kcu.TABLE_SCHEMA = ?
+    GROUP BY kcu.TABLE_NAME
+) fk ON fk.TABLE_NAME = t.TABLE_NAME
+LEFT JOIN (
+    SELECT x.TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', x.PARTITION_NAME, 'subpartition_name', x.SUBPARTITION_NAME,
+            'partition_ordinal_position', x.PARTITION_ORDINAL_POSITION,
+            'subpartition_ordinal_position', x.SUBPARTITION_ORDINAL_POSITION,
+            'partition_method', x.PARTITION_METHOD, 'subpartition_method', x.SUBPARTITION_METHOD,
+            'partition_expression', x.PARTITION_EXPRESSION, 'subpartition_expression', x.SUBPARTITION_EXPRESSION,
+            'partition_description', x.PARTITION_DESCRIPTION
+        )) AS partitions
+    FROM information_schema.PARTITIONS x
+    JOIN selected s ON s.TABLE_NAME = x.TABLE_NAME
+    WHERE x.TABLE_SCHEMA = ?
+      AND x.PARTITION_NAME IS NOT NULL
+    GROUP BY x.TABLE_NAME
+) p ON p.TABLE_NAME = t.TABLE_NAME
+WHERE t.TABLE_SCHEMA = ?
+ORDER BY t.TABLE_NAME`
+
+	rows, err := c.client.QueryContext(ctx, query, schema, opts.limit, schema, schema, schema, schema, schema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []tableMetadataRow
+	for rows.Next() {
+		r := tableMetadataRow{schemaName: schema}
+		var engine, rowFormat, columns, indexes, foreignKeys, partitions sql.NullString
+		var createEpoch sql.NullInt64
+		if err := rows.Scan(&r.tableName, &engine, &rowFormat, &createEpoch,
+			&columns, &indexes, &foreignKeys, &partitions); err != nil {
+			return nil, err
+		}
+		r.engine = engine.String
+		r.rowFormat = rowFormat.String
+		if createEpoch.Valid {
+			r.createTime = time.Unix(createEpoch.Int64, 0).UTC().Format(time.RFC3339)
+		}
+		r.columns = jsonOrEmptyArray(columns)
+		r.indexes = jsonOrEmptyArray(indexes)
+		r.foreignKeys = jsonOrEmptyArray(foreignKeys)
+		r.partitions = jsonOrEmptyArray(partitions)
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func jsonOrEmptyArray(s sql.NullString) string {
+	if !s.Valid || s.String == "" {
+		return "[]"
+	}
+	return s.String
+}
+
+type viewMetadataRow struct {
+	schemaName  string
+	viewName    string
+	definition  string
+	isUpdatable bool
+	columns     string
+}
+
+// viewMetadataOptions are the per-call settings for getViewMetadata.
+type viewMetadataOptions struct {
+	// limit is the number of rows to fetch; the caller passes the cap plus one to detect truncation.
+	limit        uint64
+	queryTimeout time.Duration
+	// reportLimit is the number of rows the caller will report (the cap). Rows beyond it are
+	// only there to detect truncation and never get the SHOW CREATE VIEW fallback.
+	reportLimit uint64
+	// readHiddenDefinitions enables the SHOW CREATE VIEW fallback (needsHiddenViewDefinitionFallback).
+	readHiddenDefinitions bool
+}
+
+// getViewMetadata returns a structural inventory of the views in one schema, one row per
+// view: its columns, SQL definition, and updatability, ordered by name. When the
+// SHOW CREATE VIEW fallback is interrupted, it returns the rows read so far together with
+// the error.
+func (c *mySQLClient) getViewMetadata(ctx context.Context, schema string, opts viewMetadataOptions) ([]viewMetadataRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	queryCtx, cancel := metadataQueryContext(ctx, opts.queryTimeout)
+	defer cancel()
+
+	// #nosec G202 -- the only concatenated part is a timeout hint rendered from an integer;
+	// the schema and limit are bind parameters.
+	query := `
+WITH selected AS (
+    SELECT TABLE_NAME
+    FROM information_schema.VIEWS
+    WHERE TABLE_SCHEMA = ?
+    ORDER BY TABLE_NAME
+    LIMIT ?
+)
+SELECT ` + maxExecutionTimeHint(opts.queryTimeout) + `
+    v.TABLE_NAME, v.VIEW_DEFINITION, (v.IS_UPDATABLE = 'YES'),
+    COALESCE(c.columns, '[]')
+FROM information_schema.VIEWS v
+JOIN selected s ON s.TABLE_NAME = v.TABLE_NAME
+LEFT JOIN (
+    SELECT x.TABLE_NAME,
+        JSON_ARRAYAGG(JSON_OBJECT(
+            'name', x.COLUMN_NAME, 'column_type', x.COLUMN_TYPE, 'nullable', x.IS_NULLABLE,
+            'ordinal_position', x.ORDINAL_POSITION
+        )) AS columns
+    FROM information_schema.COLUMNS x
+    JOIN selected s ON s.TABLE_NAME = x.TABLE_NAME
+    WHERE x.TABLE_SCHEMA = ?
+    GROUP BY x.TABLE_NAME
+) c ON c.TABLE_NAME = v.TABLE_NAME
+WHERE v.TABLE_SCHEMA = ?
+ORDER BY v.TABLE_NAME`
+
+	rows, err := c.client.QueryContext(queryCtx, query, schema, opts.limit, schema, schema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []viewMetadataRow
+	for rows.Next() {
+		r := viewMetadataRow{schemaName: schema}
+		var definition, columns sql.NullString
+		var updatable sql.NullBool
+		if err := rows.Scan(&r.viewName, &definition, &updatable, &columns); err != nil {
+			return nil, err
+		}
+		r.definition = definition.String
+		r.isUpdatable = updatable.Valid && updatable.Bool
+		r.columns = jsonOrEmptyArray(columns)
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	if opts.readHiddenDefinitions {
+		reported := results
+		if opts.reportLimit > 0 && uint64(len(reported)) > opts.reportLimit {
+			reported = reported[:opts.reportLimit]
+		}
+		if err := c.fillHiddenViewDefinitions(ctx, reported, opts.queryTimeout); err != nil {
+			return results, err
+		}
+	}
+	return results, nil
+}
+
+// viewDefinitionsError reports views whose definition could not be read with SHOW CREATE
+// VIEW. The rows themselves are still valid, with an empty definition.
+type viewDefinitionsError struct {
+	views []string
+	err   error
+}
+
+func (e *viewDefinitionsError) Error() string {
+	return fmt.Sprintf("reading %d view definition(s) with SHOW CREATE VIEW, first failure on view %q: %v", len(e.views), e.views[0], e.err)
+}
+
+func (e *viewDefinitionsError) Unwrap() error { return e.err }
+
+// fillHiddenViewDefinitions works around MySQL's pre-8.0.24 bug where a non-definer user
+// sees an empty VIEW_DEFINITION even with SHOW VIEW granted: for each row whose definition
+// came back empty, it falls back to SHOW CREATE VIEW. It is bounded by the number of rows
+// (so by the cap) and by one deadline for the whole loop. It stops at the first access
+// denied error (MySQL 1142 or 1227), because every remaining view would fail the same
+// way, and it stops when the context ends. Every failure is returned as a
+// viewDefinitionsError (or the context error) so the caller can report it.
+func (c *mySQLClient) fillHiddenViewDefinitions(ctx context.Context, rows []viewMetadataRow, queryTimeout time.Duration) error {
+	if queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, queryTimeout)
+		defer cancel()
+	}
+	var failed *viewDefinitionsError
+	for i := range rows {
+		r := &rows[i]
+		if r.definition != "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("reading view definitions with SHOW CREATE VIEW: %w", err)
+		}
+		definition, err := c.showCreateViewDefinition(ctx, r.schemaName, r.viewName)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fmt.Errorf("reading view definitions with SHOW CREATE VIEW: %w", ctxErr)
+			}
+			if failed == nil {
+				failed = &viewDefinitionsError{err: err}
+			}
+			failed.views = append(failed.views, r.viewName)
+			if mysqlErr, ok := errors.AsType[*mysql.MySQLError](err); ok && (mysqlErr.Number == 1142 || mysqlErr.Number == 1227) {
+				return failed
+			}
+			continue
+		}
+		r.definition = definition
+	}
+	if failed != nil {
+		return failed
+	}
+	return nil
+}
+
+// quoteMySQLIdentifier quotes a MySQL identifier for safe interpolation into a statement
+// that has no parameter-placeholder support (SHOW CREATE VIEW does not accept bind
+// parameters for the view name), doubling any backtick already in the identifier so it
+// cannot be used to break out of the quoted form.
+func quoteMySQLIdentifier(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// showCreateViewDefinition runs SHOW CREATE VIEW for one view and extracts its SELECT
+// body. The body starts after the quoted view name and AS; matching the name rather than
+// the first AS keeps a view or definer name containing " AS " from cutting it short. MySQL
+// 8.0 prints the schema-qualified name, older servers the bare name.
+func (c *mySQLClient) showCreateViewDefinition(ctx context.Context, schemaName, viewName string) (string, error) {
+	// #nosec G202 -- SHOW CREATE VIEW has no bind-parameter support for identifiers;
+	// quoteMySQLIdentifier escapes backticks to prevent breaking out of the quoted form.
+	query := "SHOW CREATE VIEW " + quoteMySQLIdentifier(schemaName) + "." + quoteMySQLIdentifier(viewName)
+	rows, err := c.client.QueryContext(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		return "", rows.Err()
+	}
+	var view, characterSetClient, collationConnection string
+	var createView sql.NullString
+	if err := rows.Scan(&view, &createView, &characterSetClient, &collationConnection); err != nil {
+		return "", err
+	}
+	if !createView.Valid {
+		return "", nil
+	}
+
+	for _, marker := range []string{
+		"VIEW " + quoteMySQLIdentifier(schemaName) + "." + quoteMySQLIdentifier(viewName) + " AS ",
+		"VIEW " + quoteMySQLIdentifier(viewName) + " AS ",
+	} {
+		if _, body, found := strings.Cut(createView.String, marker); found {
+			return body, rows.Err()
+		}
+	}
+	return "", rows.Err()
 }
 
 // autoIncrementColumnMaxValueCase picks the max value an auto_increment

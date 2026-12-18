@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -73,6 +74,9 @@ type mySQLScraper struct {
 	queryPlanCache         *expirable.LRU[string, string]
 	obfuscator             *obfuscator
 	lastExecutionTimestamp time.Time
+	now                    func() time.Time
+	tableMetadataRun       metadataRun
+	viewMetadataRun        metadataRun
 	serviceInstanceID      string
 	serverEndpoint         resolvedEndpoint
 
@@ -111,6 +115,7 @@ func newMySQLScraper(
 		queryPlanCache:         queryPlanCache,
 		obfuscator:             newObfuscator(),
 		lastExecutionTimestamp: time.Unix(0, 0),
+		now:                    time.Now,
 		serviceInstanceID:      serviceInstanceID,
 		serverEndpoint:         serverEndpoint,
 	}, nil
@@ -304,6 +309,689 @@ func (m *mySQLScraper) scrapeQuerySampleFunc(ctx context.Context) (plog.Logs, er
 		removeInlineQueryPlan(logs, "db.server.query_sample")
 	}
 	return logs, err
+}
+
+// mysqlMetadataColumn mirrors one element of the JSON_ARRAYAGG columns array produced by
+// getTableMetadata/getViewMetadata.
+type mysqlMetadataColumn struct {
+	Name            string `json:"name"`
+	ColumnType      string `json:"column_type"`
+	Default         string `json:"default"`
+	Nullable        string `json:"nullable"`
+	OrdinalPosition int64  `json:"ordinal_position"`
+	Key             string `json:"key"`
+	Extra           string `json:"extra"`
+}
+
+// parseMySQLMetadataColumns decodes a JSON_ARRAYAGG columns value. A table whose
+// JOIN produced no aggregated row (never expected for a real table, which always has
+// at least one column) is defended against via the query's own COALESCE(..., '[]').
+func parseMySQLMetadataColumns(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var columns []mysqlMetadataColumn
+	if err := json.Unmarshal([]byte(raw), &columns); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(columns))
+	for i := range columns {
+		col := &columns[i]
+		entry := map[string]any{
+			"name":             col.Name,
+			"column_type":      col.ColumnType,
+			"nullable":         col.Nullable == "YES",
+			"ordinal_position": col.OrdinalPosition,
+		}
+		if col.Default != "" {
+			entry["default"] = col.Default
+		}
+		if col.Key != "" {
+			entry["key"] = col.Key
+		}
+		if col.Extra != "" {
+			entry["extra"] = col.Extra
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+// mysqlMetadataIndexKeyPart mirrors one row of information_schema.STATISTICS — one row
+// per column within an index, grouped client-side by index name below, since MySQL has
+// no single-row-per-index representation to aggregate server-side the way columns/FKs do.
+type mysqlMetadataIndexKeyPart struct {
+	Name        string  `json:"name"`
+	NonUnique   int64   `json:"non_unique"`
+	IndexType   string  `json:"index_type"`
+	ColumnName  *string `json:"column_name"`
+	SeqInIndex  int64   `json:"seq_in_index"`
+	Cardinality *int64  `json:"cardinality"`
+	// Expression is only non-empty for a functional index (MySQL >= 8.0.13), whose key
+	// part has no plain column reference -- ColumnName is NULL for that key part, and
+	// the indexed expression is the only indication of what it actually indexes.
+	Expression string `json:"expression"`
+}
+
+// parseMySQLMetadataIndexes decodes a JSON_ARRAYAGG indexes value (one entry per
+// key part) and groups it client-side into one entry per index, columns ordered by
+// seq_in_index, since information_schema.STATISTICS has no per-index row to
+// aggregate against directly.
+func parseMySQLMetadataIndexes(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var keyParts []mysqlMetadataIndexKeyPart
+	if err := json.Unmarshal([]byte(raw), &keyParts); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(keyParts, func(i, j int) bool {
+		if keyParts[i].Name != keyParts[j].Name {
+			return keyParts[i].Name < keyParts[j].Name
+		}
+		return keyParts[i].SeqInIndex < keyParts[j].SeqInIndex
+	})
+
+	type indexAccum struct {
+		nonUnique   bool
+		indexType   string
+		columnNames []string
+		cardinality int64
+		expressions []string
+	}
+	order := make([]string, 0)
+	byName := make(map[string]*indexAccum)
+	for i := range keyParts {
+		kp := &keyParts[i]
+		acc, ok := byName[kp.Name]
+		if !ok {
+			acc = &indexAccum{nonUnique: kp.NonUnique != 0, indexType: kp.IndexType}
+			byName[kp.Name] = acc
+			order = append(order, kp.Name)
+		}
+		if kp.ColumnName != nil {
+			acc.columnNames = append(acc.columnNames, *kp.ColumnName)
+		}
+		if kp.Expression != "" {
+			acc.expressions = append(acc.expressions, kp.Expression)
+		}
+		if kp.Cardinality != nil {
+			acc.cardinality = *kp.Cardinality
+		}
+	}
+
+	result := make([]any, 0, len(order))
+	for _, name := range order {
+		acc := byName[name]
+		entry := map[string]any{
+			"name":         name,
+			"non_unique":   acc.nonUnique,
+			"index_type":   acc.indexType,
+			"column_names": strings.Join(acc.columnNames, ","),
+			"cardinality":  acc.cardinality,
+		}
+		if len(acc.expressions) > 0 {
+			entry["expression"] = strings.Join(acc.expressions, ",")
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+// mysqlMetadataForeignKey mirrors one element of the JSON_ARRAYAGG foreign_keys array
+// produced by getTableMetadata.
+type mysqlMetadataForeignKey struct {
+	Name                  string `json:"name"`
+	ColumnName            string `json:"column_name"`
+	ReferencedTableSchema string `json:"referenced_table_schema"`
+	ReferencedTableName   string `json:"referenced_table_name"`
+	ReferencedColumnName  string `json:"referenced_column_name"`
+	OrdinalPosition       int64  `json:"ordinal_position"`
+	UpdateRule            string `json:"update_rule"`
+	DeleteRule            string `json:"delete_rule"`
+}
+
+// parseMySQLMetadataForeignKeys decodes a JSON_ARRAYAGG foreign_keys value (one entry
+// per column, for composite foreign keys) and groups it client-side into one entry per
+// constraint, columns ordered by ordinal_position so a composite key's referencing and
+// referenced columns stay correctly paired.
+func parseMySQLMetadataForeignKeys(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var rows []mysqlMetadataForeignKey
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Name != rows[j].Name {
+			return rows[i].Name < rows[j].Name
+		}
+		return rows[i].OrdinalPosition < rows[j].OrdinalPosition
+	})
+
+	type fkAccum struct {
+		columnNames           []string
+		referencedTableSchema string
+		referencedTableName   string
+		referencedColumnNames []string
+		updateRule            string
+		deleteRule            string
+	}
+	order := make([]string, 0)
+	byName := make(map[string]*fkAccum)
+	for i := range rows {
+		r := &rows[i]
+		acc, ok := byName[r.Name]
+		if !ok {
+			acc = &fkAccum{
+				referencedTableSchema: r.ReferencedTableSchema,
+				referencedTableName:   r.ReferencedTableName,
+				updateRule:            r.UpdateRule,
+				deleteRule:            r.DeleteRule,
+			}
+			byName[r.Name] = acc
+			order = append(order, r.Name)
+		}
+		acc.columnNames = append(acc.columnNames, r.ColumnName)
+		acc.referencedColumnNames = append(acc.referencedColumnNames, r.ReferencedColumnName)
+	}
+
+	result := make([]any, 0, len(order))
+	for _, name := range order {
+		acc := byName[name]
+		result = append(result, map[string]any{
+			"name":                    name,
+			"column_names":            strings.Join(acc.columnNames, ","),
+			"referenced_table_schema": acc.referencedTableSchema,
+			"referenced_table_name":   acc.referencedTableName,
+			"referenced_column_names": strings.Join(acc.referencedColumnNames, ","),
+			"update_rule":             acc.updateRule,
+			"delete_rule":             acc.deleteRule,
+		})
+	}
+	return result, nil
+}
+
+// mysqlMetadataPartitionRow mirrors one row of information_schema.PARTITIONS -- one row
+// per partition, or one row per subpartition when the table is subpartitioned.
+type mysqlMetadataPartitionRow struct {
+	Name                        string  `json:"name"`
+	SubpartitionName            *string `json:"subpartition_name"`
+	PartitionOrdinalPosition    int64   `json:"partition_ordinal_position"`
+	SubpartitionOrdinalPosition *int64  `json:"subpartition_ordinal_position"`
+	PartitionMethod             string  `json:"partition_method"`
+	SubpartitionMethod          *string `json:"subpartition_method"`
+	PartitionExpression         string  `json:"partition_expression"`
+	SubpartitionExpression      *string `json:"subpartition_expression"`
+	PartitionDescription        string  `json:"partition_description"`
+}
+
+// parseMySQLMetadataPartitions decodes a JSON_ARRAYAGG partitions value (one entry per
+// partition, or one entry per subpartition when subpartitioned) and groups it
+// client-side into one entry per partition, with nested subpartitions ordered by
+// subpartition_ordinal_position.
+func parseMySQLMetadataPartitions(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var rows []mysqlMetadataPartitionRow
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].PartitionOrdinalPosition != rows[j].PartitionOrdinalPosition {
+			return rows[i].PartitionOrdinalPosition < rows[j].PartitionOrdinalPosition
+		}
+		iPos, jPos := int64(0), int64(0)
+		if rows[i].SubpartitionOrdinalPosition != nil {
+			iPos = *rows[i].SubpartitionOrdinalPosition
+		}
+		if rows[j].SubpartitionOrdinalPosition != nil {
+			jPos = *rows[j].SubpartitionOrdinalPosition
+		}
+		return iPos < jPos
+	})
+
+	type partitionAccum struct {
+		ordinalPosition      int64
+		partitionMethod      string
+		partitionExpression  string
+		partitionDescription string
+		subpartitions        []any
+	}
+	order := make([]string, 0)
+	byName := make(map[string]*partitionAccum)
+	for i := range rows {
+		r := &rows[i]
+		acc, ok := byName[r.Name]
+		if !ok {
+			acc = &partitionAccum{
+				ordinalPosition:      r.PartitionOrdinalPosition,
+				partitionMethod:      r.PartitionMethod,
+				partitionExpression:  r.PartitionExpression,
+				partitionDescription: r.PartitionDescription,
+			}
+			byName[r.Name] = acc
+			order = append(order, r.Name)
+		}
+		if r.SubpartitionName != nil {
+			subpartitionOrdinal := int64(0)
+			if r.SubpartitionOrdinalPosition != nil {
+				subpartitionOrdinal = *r.SubpartitionOrdinalPosition
+			}
+			subpartitionMethod := ""
+			if r.SubpartitionMethod != nil {
+				subpartitionMethod = *r.SubpartitionMethod
+			}
+			subpartitionExpression := ""
+			if r.SubpartitionExpression != nil {
+				subpartitionExpression = *r.SubpartitionExpression
+			}
+			acc.subpartitions = append(acc.subpartitions, map[string]any{
+				"name":                          *r.SubpartitionName,
+				"subpartition_ordinal_position": subpartitionOrdinal,
+				"subpartition_method":           subpartitionMethod,
+				"subpartition_expression":       subpartitionExpression,
+			})
+		}
+	}
+
+	result := make([]any, 0, len(order))
+	for _, name := range order {
+		acc := byName[name]
+		entry := map[string]any{
+			"name":                       name,
+			"partition_ordinal_position": acc.ordinalPosition,
+			"partition_method":           acc.partitionMethod,
+			"partition_expression":       acc.partitionExpression,
+			"partition_description":      acc.partitionDescription,
+		}
+		if len(acc.subpartitions) > 0 {
+			entry["subpartitions"] = acc.subpartitions
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+// metadataRun tracks when an inventory event last ran in full, which schemas still need a
+// retry, and when a retry may run, so a failed schema is retried without re-emitting the
+// schemas that already succeeded.
+type metadataRun struct {
+	last           time.Time
+	pending        []string
+	retryNotBefore time.Time
+}
+
+// fullDue reports whether a full run is needed: it never ran or the interval has elapsed,
+// and no retry spacing is still pending after a failed listing.
+func (r *metadataRun) fullDue(now time.Time, interval time.Duration) bool {
+	return (r.last.IsZero() || now.Sub(r.last) >= interval) && !now.Before(r.retryNotBefore)
+}
+
+// retryDue reports whether the pending schemas may be retried now.
+func (r *metadataRun) retryDue(now time.Time) bool {
+	return len(r.pending) > 0 && !now.Before(r.retryNotBefore)
+}
+
+// finish records the outcome of a run. spaced is true when a retryable failure happened,
+// which delays the next retry by the spacing.
+func (r *metadataRun) finish(now time.Time, interval time.Duration, pending []string, spaced bool) {
+	r.pending = pending
+	r.retryNotBefore = time.Time{}
+	if spaced {
+		r.retryNotBefore = now.Add(metadataRetrySpacing(interval))
+	}
+}
+
+// metadataRetrySpacing is the least time between retries of a failed schema.
+func metadataRetrySpacing(interval time.Duration) time.Duration {
+	return min(interval, time.Minute)
+}
+
+// isPermanentMetadataError reports errors that retrying cannot fix: access denied for the
+// user, the database or an object.
+func isPermanentMetadataError(err error) bool {
+	if mysqlErr, ok := errors.AsType[*mysql.MySQLError](err); ok {
+		switch mysqlErr.Number {
+		case 1044, 1045, 1142, 1227:
+			return true
+		}
+	}
+	return false
+}
+
+// schemaResult is the outcome of scraping one schema.
+type schemaResult int
+
+const (
+	schemaOK schemaResult = iota
+	// schemaRetry failed with an error a later attempt may get past.
+	schemaRetry
+	// schemaGiveUp failed with an error only a configuration change fixes.
+	schemaGiveUp
+)
+
+// capPlusOne returns the row limit to fetch so that one extra row reveals truncation.
+func capPlusOne(limit uint64) uint64 {
+	if limit == math.MaxUint64 {
+		return limit
+	}
+	return limit + 1
+}
+
+// metadataFetchError names the schema in an error and, for an access denied error,
+// which grant is missing.
+func metadataFetchError(schema string, err error, grant string) error {
+	if mysqlErr, ok := errors.AsType[*mysql.MySQLError](err); ok {
+		switch mysqlErr.Number {
+		case 1044, 1142, 1227:
+			return fmt.Errorf("schema %q: %w (access denied: %s)", schema, err, grant)
+		}
+	}
+	return fmt.Errorf("schema %q: %w", schema, err)
+}
+
+// warnMetadataUnsupported logs why an inventory event is skipped on this server.
+func (m *mySQLScraper) warnMetadataUnsupported(event string) {
+	versionText := "unknown"
+	if m.detectedVersion.version != nil {
+		versionText = m.detectedVersion.version.String()
+	}
+	m.logger.Warn("skipping metadata collection, it requires MySQL 8.0 or later",
+		zap.String("event", event),
+		zap.String("product", m.detectedVersion.productString()),
+		zap.String("version", versionText),
+	)
+}
+
+// metadataSchemasRun is the outcome of one pass over the schemas.
+type metadataSchemasRun struct {
+	// recorded is the number of events recorded.
+	recorded int
+	// failed counts schemas that failed, whether or not they will be retried.
+	failed int
+	// pending holds the schemas to retry: retryable failures and schemas not reached
+	// because the context ended.
+	pending []string
+	// spaced is true when a retryable failure happened, so the retry waits.
+	spaced bool
+}
+
+// failureResult classifies a failed schema fetch.
+func failureResult(err error) schemaResult {
+	if isPermanentMetadataError(err) {
+		return schemaGiveUp
+	}
+	return schemaRetry
+}
+
+// forEachMetadataSchema calls fn for each schema in order.
+func forEachMetadataSchema(ctx context.Context, schemas []string, fn func(schema string) (recorded int, result schemaResult)) metadataSchemasRun {
+	var run metadataSchemasRun
+	for i, schema := range schemas {
+		if ctx.Err() != nil {
+			run.pending = append(run.pending, schemas[i:]...)
+			return run
+		}
+		n, result := fn(schema)
+		run.recorded += n
+		switch result {
+		case schemaRetry:
+			run.failed++
+			run.spaced = true
+			run.pending = append(run.pending, schema)
+		case schemaGiveUp:
+			run.failed++
+		case schemaOK:
+		}
+	}
+	return run
+}
+
+// addStoppedError reports a context that ended before every schema was read.
+func addStoppedError(ctx context.Context, retry []string, errs *scrapererror.ScrapeErrors) {
+	if err := ctx.Err(); err != nil && len(retry) > 0 {
+		errs.AddPartial(1, fmt.Errorf("stopped before reading every schema: %w", err))
+	}
+}
+
+// scrapeTableMetadataFunc collects db.server.table_metadata: a structural
+// inventory of the base tables of each schema, refreshed on its own slower interval
+// since structure changes rarely.
+func (m *mySQLScraper) scrapeTableMetadataFunc(ctx context.Context) (plog.Logs, error) {
+	if m.sqlclient == nil {
+		return plog.NewLogs(), errors.New("failed to connect to MySQL client")
+	}
+
+	errs := &scrapererror.ScrapeErrors{}
+	cfg := m.config.TableMetadataCollection
+	nowTime := m.now()
+	full := m.tableMetadataRun.fullDue(nowTime, cfg.CollectionInterval)
+
+	switch {
+	case !full && !m.tableMetadataRun.retryDue(nowTime):
+		m.logger.Debug("Skipping table metadata scrape, not enough time has passed since last execution")
+	case ctx.Err() != nil:
+		errs.AddPartial(1, ctx.Err())
+	case full && !m.detectedVersion.supportsJSONAggregation():
+		m.warnMetadataUnsupported("db.server.table_metadata")
+		m.tableMetadataRun = metadataRun{last: nowTime}
+	default:
+		m.scrapeTableMetadata(ctx, nowTime, full, errs)
+	}
+
+	return m.emitLogs(errs)
+}
+
+func (m *mySQLScraper) scrapeTableMetadata(ctx context.Context, nowTime time.Time, full bool, errs *scrapererror.ScrapeErrors) {
+	cfg := m.config.TableMetadataCollection
+	ts := pcommon.NewTimestampFromTime(nowTime)
+
+	schemas := m.tableMetadataRun.pending
+	if full {
+		var err error
+		schemas, err = m.sqlclient.listMetadataSchemas(ctx, cfg.QueryTimeout)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("listing schemas: %w", err))
+			permanent := isPermanentMetadataError(err)
+			if permanent {
+				m.tableMetadataRun.last = nowTime
+			}
+			m.tableMetadataRun.finish(nowTime, cfg.CollectionInterval, nil, !permanent)
+			return
+		}
+	}
+
+	run := forEachMetadataSchema(ctx, schemas, func(schema string) (int, schemaResult) {
+		return m.scrapeTableSchema(ctx, ts, schema, errs)
+	})
+	addStoppedError(ctx, run.pending, errs)
+
+	if full {
+		m.tableMetadataRun.last = nowTime
+		switch {
+		case len(schemas) == 0:
+			m.logger.Warn("no schemas are visible to the user, so no table metadata was collected; grant REFERENCES or SELECT on the tables to collect it")
+		case run.recorded == 0 && run.failed == 0:
+			m.logger.Warn("no tables were found in any visible schema; the user probably lacks REFERENCES or SELECT on the tables, which MySQL requires to show them",
+				zap.Int("schemas", len(schemas)))
+		}
+	}
+	m.tableMetadataRun.finish(nowTime, cfg.CollectionInterval, run.pending, run.spaced)
+}
+
+// scrapeTableSchema records the tables of one schema and reports how many it recorded and
+// how the schema fared.
+func (m *mySQLScraper) scrapeTableSchema(ctx context.Context, ts pcommon.Timestamp, schema string, errs *scrapererror.ScrapeErrors) (int, schemaResult) {
+	cfg := m.config.TableMetadataCollection
+	rows, err := m.sqlclient.getTableMetadata(ctx, schema, tableMetadataOptions{
+		limit:                  capPlusOne(uint64(cfg.MaxTables)),
+		queryTimeout:           cfg.QueryTimeout,
+		includeIndexExpression: m.detectedVersion.supportsIndexExpression(),
+	})
+	if err != nil {
+		errs.AddPartial(1, metadataFetchError(schema, err, "grant REFERENCES or SELECT on the schema's tables"))
+		return 0, failureResult(err)
+	}
+	if uint(len(rows)) > cfg.MaxTables {
+		rows = rows[:cfg.MaxTables]
+		m.logger.Warn("table metadata truncated to the configured maximum for this schema",
+			zap.String("schema", schema), zap.Uint("max_tables", cfg.MaxTables))
+	}
+
+	recorded := 0
+	for i := range rows {
+		r := &rows[i]
+		columns, err := parseMySQLMetadataColumns(r.columns)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("schema %q table %q: parsing columns: %w", schema, r.tableName, err))
+			continue
+		}
+		indexes, err := parseMySQLMetadataIndexes(r.indexes)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("schema %q table %q: parsing indexes: %w", schema, r.tableName, err))
+			continue
+		}
+		foreignKeys, err := parseMySQLMetadataForeignKeys(r.foreignKeys)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("schema %q table %q: parsing foreign keys: %w", schema, r.tableName, err))
+			continue
+		}
+		partitions, err := parseMySQLMetadataPartitions(r.partitions)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("schema %q table %q: parsing partitions: %w", schema, r.tableName, err))
+			continue
+		}
+
+		m.lb.RecordDbServerTableMetadataEvent(
+			ctx,
+			ts,
+			r.schemaName,
+			metadata.AttributeDbSystemNameMysql,
+			columns,
+			r.createTime,
+			r.engine,
+			foreignKeys,
+			indexes,
+			partitions,
+			r.rowFormat,
+			r.tableName,
+		)
+		recorded++
+	}
+	return recorded, schemaOK
+}
+
+// scrapeViewMetadataFunc collects db.server.view_metadata: a structural inventory of
+// the views of each schema, off by default. Refreshed on its own slower interval since
+// structure changes rarely.
+func (m *mySQLScraper) scrapeViewMetadataFunc(ctx context.Context) (plog.Logs, error) {
+	if m.sqlclient == nil {
+		return plog.NewLogs(), errors.New("failed to connect to MySQL client")
+	}
+
+	errs := &scrapererror.ScrapeErrors{}
+	cfg := m.config.ViewMetadataCollection
+	nowTime := m.now()
+	full := m.viewMetadataRun.fullDue(nowTime, cfg.CollectionInterval)
+
+	switch {
+	case !full && !m.viewMetadataRun.retryDue(nowTime):
+		m.logger.Debug("Skipping view metadata scrape, not enough time has passed since last execution")
+	case ctx.Err() != nil:
+		errs.AddPartial(1, ctx.Err())
+	case full && !m.detectedVersion.supportsJSONAggregation():
+		m.warnMetadataUnsupported("db.server.view_metadata")
+		m.viewMetadataRun = metadataRun{last: nowTime}
+	default:
+		m.scrapeViewMetadata(ctx, nowTime, full, errs)
+	}
+
+	return m.emitLogs(errs)
+}
+
+func (m *mySQLScraper) scrapeViewMetadata(ctx context.Context, nowTime time.Time, full bool, errs *scrapererror.ScrapeErrors) {
+	cfg := m.config.ViewMetadataCollection
+	ts := pcommon.NewTimestampFromTime(nowTime)
+
+	schemas := m.viewMetadataRun.pending
+	if full {
+		var err error
+		schemas, err = m.sqlclient.listMetadataSchemas(ctx, cfg.QueryTimeout)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("listing schemas: %w", err))
+			permanent := isPermanentMetadataError(err)
+			if permanent {
+				m.viewMetadataRun.last = nowTime
+			}
+			m.viewMetadataRun.finish(nowTime, cfg.CollectionInterval, nil, !permanent)
+			return
+		}
+	}
+
+	run := forEachMetadataSchema(ctx, schemas, func(schema string) (int, schemaResult) {
+		return m.scrapeViewSchema(ctx, ts, schema, errs)
+	})
+	addStoppedError(ctx, run.pending, errs)
+
+	if full {
+		m.viewMetadataRun.last = nowTime
+	}
+	m.viewMetadataRun.finish(nowTime, cfg.CollectionInterval, run.pending, run.spaced)
+}
+
+// scrapeViewSchema records the views of one schema and reports how many it recorded and
+// how the schema fared.
+func (m *mySQLScraper) scrapeViewSchema(ctx context.Context, ts pcommon.Timestamp, schema string, errs *scrapererror.ScrapeErrors) (int, schemaResult) {
+	cfg := m.config.ViewMetadataCollection
+	rows, err := m.sqlclient.getViewMetadata(ctx, schema, viewMetadataOptions{
+		limit:                 capPlusOne(uint64(cfg.MaxViews)),
+		queryTimeout:          cfg.QueryTimeout,
+		reportLimit:           uint64(cfg.MaxViews),
+		readHiddenDefinitions: m.detectedVersion.needsHiddenViewDefinitionFallback(),
+	})
+	if err != nil {
+		errs.AddPartial(1, metadataFetchError(schema, err, "grant SHOW VIEW and SELECT on the schema's views"))
+		// Rows returned with an error were read before the definition fallback failed or
+		// was interrupted. They are recorded now and not retried, so they are not emitted
+		// twice.
+		if len(rows) == 0 {
+			return 0, failureResult(err)
+		}
+	}
+	if uint(len(rows)) > cfg.MaxViews {
+		rows = rows[:cfg.MaxViews]
+		m.logger.Warn("view metadata truncated to the configured maximum for this schema",
+			zap.String("schema", schema), zap.Uint("max_views", cfg.MaxViews))
+	}
+
+	recorded := 0
+	for i := range rows {
+		r := &rows[i]
+		columns, err := parseMySQLMetadataColumns(r.columns)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("schema %q view %q: parsing columns: %w", schema, r.viewName, err))
+			continue
+		}
+
+		m.lb.RecordDbServerViewMetadataEvent(
+			ctx,
+			ts,
+			r.schemaName,
+			metadata.AttributeDbSystemNameMysql,
+			columns,
+			r.definition,
+			r.isUpdatable,
+			r.viewName,
+		)
+		recorded++
+	}
+	return recorded, schemaOK
 }
 
 func (m *mySQLScraper) scrapeHealth(now pcommon.Timestamp) {

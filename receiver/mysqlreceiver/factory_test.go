@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -135,4 +136,39 @@ func TestCreateLogs(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, logsReceiver)
+}
+
+func TestCreateDefaultConfigMetadataCollection(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+
+	assert.Equal(t, 10*time.Minute, cfg.TableMetadataCollection.CollectionInterval)
+	assert.Equal(t, 60*time.Second, cfg.TableMetadataCollection.QueryTimeout)
+	assert.Equal(t, uint(300), cfg.TableMetadataCollection.MaxTables)
+	assert.Equal(t, 10*time.Minute, cfg.ViewMetadataCollection.CollectionInterval)
+	assert.Equal(t, 60*time.Second, cfg.ViewMetadataCollection.QueryTimeout)
+	assert.Equal(t, uint(1000), cfg.ViewMetadataCollection.MaxViews)
+}
+
+func TestCreateLogsWithMetadataEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tables bool
+		views  bool
+	}{
+		{name: "neither"},
+		{name: "tables only", tables: true},
+		{name: "views only", views: true},
+		{name: "both", tables: true, views: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Username = "otel"
+			cfg.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = tc.tables
+			cfg.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = tc.views
+
+			r, err := NewFactory().CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
+			require.NoError(t, err)
+			require.NotNil(t, r)
+		})
+	}
 }

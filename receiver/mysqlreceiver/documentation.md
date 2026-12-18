@@ -1011,6 +1011,25 @@ This provides real-time visibility into active queries, helping users monitor da
 | mysql.blocking.object.name | The name of the table whose lock this session is waiting on. Empty string when not blocked or when blocking isn't measurable on this engine/version. | Any Str | - |
 | mysql.events_statements_current.event_id | Identifier of the statement currently executing on the thread; changes only when a new statement begins. Together with `mysql.threads.thread_id` it identifies one statement execution across scrapes. | Any Int | - |
 
+### db.server.table_metadata
+
+Structural inventory of a table, including its columns, indexes, foreign keys, partitions, and engine. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The name of the database the statement was executed against, or empty if not available. | Any Str | - |
+| db.system.name | The name of the database system. | Str: ``mysql`` | - |
+| mysql.table.columns | The columns of the table or view, each with name, column_type, nullable, and ordinal_position. Table columns also carry default, key, and extra. | Any Slice | - |
+| mysql.table.create_time | ISO 8601 timestamp of when the table was created. | Any Str | - |
+| mysql.table.engine | The storage engine for the table (e.g. InnoDB, MyISAM). | Any Str | - |
+| mysql.table.foreign_keys | The foreign keys defined on the table, each with name, column_names, referenced_table_schema, referenced_table_name, referenced_column_names, update_rule, and delete_rule. | Any Slice | - |
+| mysql.table.indexes | The indexes defined on the table, each with name, uniqueness, type, columns, and cardinality. | Any Slice | - |
+| mysql.table.partitions | The partitions defined on the table, if any, with their method and expression. | Any Slice | - |
+| mysql.table.row_format | The physical storage format of table rows (e.g. Dynamic, Compact). | Any Str | - |
+| table | Table name for event or process. | Any Str | - |
+
 ### db.server.top_query
 
 Top query collection enables monitoring of the queries that consumed the most CPU in the database.
@@ -1030,6 +1049,21 @@ This provides insights into query performance and resource usage, helping users 
 | mysql.events_statements_summary_by_digest.sum_timer_wait | The total time spent executing the statement, report in delta seconds. | Any Double | - |
 | mysql.events_statements_summary_by_digest.examined_rows | The number of rows examined by the statement, reported as a delta value. | Any Int | - |
 | mysql.events_statements_summary_by_digest.returned_rows | The number of rows returned by the statement, reported as a delta value. | Any Int | - |
+
+### db.server.view_metadata
+
+Structural inventory of a view, including its columns, SQL definition, and updatability. Collected on its own, slower interval since structure changes rarely.
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| db.namespace | The name of the database the statement was executed against, or empty if not available. | Any Str | - |
+| db.system.name | The name of the database system. | Str: ``mysql`` | - |
+| mysql.table.columns | The columns of the table or view, each with name, column_type, nullable, and ordinal_position. Table columns also carry default, key, and extra. | Any Slice | - |
+| mysql.view.definition | The view's defining SELECT statement. | Any Str | - |
+| mysql.view.is_updatable | Whether the view supports UPDATE/DELETE/INSERT directly against it. | Any Bool | - |
+| table | Table name for event or process. | Any Str | - |
 
 ## Resource Attributes
 

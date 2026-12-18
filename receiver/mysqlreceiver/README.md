@@ -57,6 +57,42 @@ GRANT BACKUP_ADMIN ON *.* TO '<your-user>'@'%';
 
 MySQL 8.0.30 and later versions do not require `BACKUP_ADMIN` for these metrics.
 
+### Table and view metadata events
+
+`db.server.table_metadata` and `db.server.view_metadata` report an inventory of tables and
+views: columns, indexes, foreign keys, partitions and engine for tables; columns, SQL
+definition and updatability for views. Each runs on its own collection interval (default 10
+minutes) and is queried one schema at a time. Both events are off by default.
+
+These events need MySQL 8.0 or later. On MariaDB, on MySQL before 8.0, or when the server
+version could not be detected, the receiver logs a warning and skips them without an error.
+
+Each schema is capped separately by `max_tables` and `max_views`, ordered by name. When a
+schema has more objects than the cap, the extra ones are dropped and a warning names the
+schema and the cap. Each query is stopped after `query_timeout`.
+
+A schema that fails with a transient error is retried at most once per minute, or once per
+`collection_interval` if that is shorter, without re-reading the schemas that succeeded. A
+missing privilege is not retried until the next full collection.
+
+MySQL only shows a user the tables and views it holds some privilege on, so a missing grant
+makes objects disappear rather than fail. Tables need `REFERENCES` or `SELECT` on the
+schema:
+
+```sql
+GRANT REFERENCES ON <schema>.* TO '<your-user>'@'%';
+```
+
+View definitions additionally need `SHOW VIEW` and `SELECT`. Without them the views are still
+reported, with an empty definition:
+
+```sql
+GRANT SHOW VIEW, SELECT ON <schema>.* TO '<your-user>'@'%';
+```
+
+If no schema returns any table, the receiver logs a warning that the user probably lacks
+`REFERENCES` or `SELECT`.
+
 ## Configuration
 
 
@@ -115,6 +151,14 @@ service:
   - `query_plan_cache_size`: (optional, default = `1000`). The query plan cache size. Once we got query plan results from explain queries, we will store them in the cache.
     This defines the cache's size for query plan.
   - `query_plan_cache_ttl`: (optional, example = `1m`, default = `1h`). How long until a query plan expires in the cache. The receiver will run an explain query to MySQL to get the query plan after it expires.
+- `table_metadata_collection`: Additional configuration for table metadata collection (`db.server.table_metadata` event):
+  - `collection_interval`: (optional, default = `10m`): The interval at which table metadata is emitted, independently of the global `collection_interval`. Same semantics as `top_query_collection.collection_interval`: a value below the global interval has no effect.
+  - `max_tables`: (optional, default = `300`): The maximum number of tables to report per schema on each poll. Must be greater than 0.
+  - `query_timeout`: (optional, default = `60s`): The time after which a metadata query is stopped. Must be greater than 0.
+- `view_metadata_collection`: Additional configuration for view metadata collection (`db.server.view_metadata` event, disabled by default):
+  - `collection_interval`: (optional, default = `10m`): Same semantics as `table_metadata_collection.collection_interval`.
+  - `max_views`: (optional, default = `1000`): The maximum number of views to report per schema on each poll. Must be greater than 0.
+  - `query_timeout`: (optional, default = `60s`): The time after which a metadata query is stopped. Must be greater than 0.
 
 ### Example Configuration
 

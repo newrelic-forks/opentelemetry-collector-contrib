@@ -1,0 +1,7 @@
+change_type: enhancement
+component: receiver/mysql
+note: Add the `db.server.table_metadata` and `db.server.view_metadata` events.
+# TODO: replace 0 with the real issue number, which is still needed.
+issues: [0]
+subtext:
+change_logs: [user]

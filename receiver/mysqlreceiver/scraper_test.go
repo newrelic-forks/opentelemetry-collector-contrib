@@ -5,8 +5,10 @@ package mysqlreceiver
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/hashicorp/go-version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1704,6 +1707,96 @@ type mockClient struct {
 	innodbStatsCallCount        int
 	tableIoWaitsCallCount       int
 	indexIoWaitsCallCount       int
+
+	// Canned metadata results. The rows carry pre-serialized JSON sub-arrays rather than
+	// flat columns, so tests supply them directly instead of through a fixture file.
+	// tableMetadataRows/viewMetadataRows are returned for every schema that has no entry in
+	// the per-schema maps. Like the real client, the mock returns at most opts.limit rows.
+	metadataSchemas          []string
+	metadataSchemasErr       error
+	metadataSchemasCalls     int
+	tableMetadataRows        []tableMetadataRow
+	viewMetadataRows         []viewMetadataRow
+	tableMetadataBySchema    map[string][]tableMetadataRow
+	viewMetadataBySchema     map[string][]viewMetadataRow
+	tableMetadataErr         error
+	viewMetadataErr          error
+	tableMetadataErrBySchema map[string]error
+	viewMetadataErrBySchema  map[string]error
+	tableMetadataCalls       []tableMetadataCall
+	viewMetadataCalls        []viewMetadataCall
+	// onTableMetadata and onViewMetadata run inside the call, e.g. to cancel a context.
+	onTableMetadata func(schema string)
+	onViewMetadata  func(schema string)
+	// viewMetadataKeepRowsOnErr returns the schema's rows together with its error, as the
+	// client does when the SHOW CREATE VIEW fallback fails.
+	viewMetadataKeepRowsOnErr bool
+}
+
+type tableMetadataCall struct {
+	schema string
+	opts   tableMetadataOptions
+}
+
+type viewMetadataCall struct {
+	schema string
+	opts   viewMetadataOptions
+}
+
+func (c *mockClient) listMetadataSchemas(context.Context, time.Duration) ([]string, error) {
+	c.metadataSchemasCalls++
+	if c.metadataSchemasErr != nil {
+		return nil, c.metadataSchemasErr
+	}
+	if c.metadataSchemas == nil {
+		return []string{"testdb"}, nil
+	}
+	return c.metadataSchemas, nil
+}
+
+func (c *mockClient) getTableMetadata(_ context.Context, schema string, opts tableMetadataOptions) ([]tableMetadataRow, error) {
+	c.tableMetadataCalls = append(c.tableMetadataCalls, tableMetadataCall{schema: schema, opts: opts})
+	if c.onTableMetadata != nil {
+		c.onTableMetadata(schema)
+	}
+	if err, ok := c.tableMetadataErrBySchema[schema]; ok {
+		return nil, err
+	}
+	if c.tableMetadataErr != nil {
+		return nil, c.tableMetadataErr
+	}
+	rows, ok := c.tableMetadataBySchema[schema]
+	if !ok {
+		rows = c.tableMetadataRows
+	}
+	if uint64(len(rows)) > opts.limit {
+		rows = rows[:opts.limit]
+	}
+	return rows, nil
+}
+
+func (c *mockClient) getViewMetadata(_ context.Context, schema string, opts viewMetadataOptions) ([]viewMetadataRow, error) {
+	c.viewMetadataCalls = append(c.viewMetadataCalls, viewMetadataCall{schema: schema, opts: opts})
+	if c.onViewMetadata != nil {
+		c.onViewMetadata(schema)
+	}
+	if err, ok := c.viewMetadataErrBySchema[schema]; ok {
+		if c.viewMetadataKeepRowsOnErr {
+			return c.viewMetadataBySchema[schema], err
+		}
+		return nil, err
+	}
+	if c.viewMetadataErr != nil {
+		return nil, c.viewMetadataErr
+	}
+	rows, ok := c.viewMetadataBySchema[schema]
+	if !ok {
+		rows = c.viewMetadataRows
+	}
+	if uint64(len(rows)) > opts.limit {
+		rows = rows[:opts.limit]
+	}
+	return rows, nil
 }
 
 type queryPlanSpyClient struct {
@@ -2698,6 +2791,274 @@ func newTopQueryScraper(t *testing.T, mc *mockClient) *mySQLScraper {
 	return s
 }
 
+// newTableMetadataScraper creates a mySQLScraper configured for table/view metadata
+// tests, with both events enabled.
+func newTableMetadataScraper(t *testing.T, mc *mockClient) *mySQLScraper {
+	t.Helper()
+	cfg := createDefaultConfig().(*Config)
+	cfg.Username = "otel"
+	cfg.Password = "otel"
+	cfg.AddrConfig = confignet.AddrConfig{Endpoint: "localhost:3306"}
+	cfg.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = true
+	cfg.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = true
+	cfg.LogsBuilderConfig.ResourceAttributes.DbSystemName.Enabled = true
+	s, err := newMySQLScraper(receivertest.NewNopSettings(metadata.Type), cfg, nil, newCache[int64](1), nil)
+	require.NoError(t, err)
+	s.sqlclient = mc
+	s.detectedVersion = mc.getDBVersion()
+	s.now = newFakeClock().Now
+	return s
+}
+
+// fakeClock is the injected clock for interval tests; nothing sleeps or reads wall time.
+type fakeClock struct{ t time.Time }
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time          { return c.t }
+func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+// withClock replaces the scraper's clock with a fresh fake clock and returns it.
+func withClock(s *mySQLScraper) *fakeClock {
+	c := newFakeClock()
+	s.now = c.Now
+	return c
+}
+
+// withLogObserver replaces the scraper's logger and returns the recorded entries.
+func withLogObserver(s *mySQLScraper) *observer.ObservedLogs {
+	core, logs := observer.New(zapcore.DebugLevel)
+	s.logger = zap.New(core)
+	return logs
+}
+
+func TestScrapeTableMetadata(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "orders", engine: "InnoDB", rowFormat: "Dynamic",
+				createTime: "2026-01-01T00:00:00Z",
+				columns:    `[{"name":"id","column_type":"int","nullable":"NO","ordinal_position":1,"key":"PRI","extra":"auto_increment"}]`,
+				indexes:    `[{"name":"PRIMARY","non_unique":0,"index_type":"BTREE","column_name":"id","seq_in_index":1,"cardinality":58309}]`,
+				foreignKeys: `[{"name":"fk_orders_user_id","column_name":"user_id","referenced_table_schema":"testdb",` +
+					`"referenced_table_name":"users","referenced_column_name":"id","ordinal_position":1,"update_rule":"RESTRICT","delete_rule":"CASCADE"}]`,
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	require.Len(t, mc.tableMetadataCalls, 1)
+
+	records := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	require.Equal(t, 1, records.Len())
+	record := records.At(0)
+	assert.Equal(t, "db.server.table_metadata", record.EventName())
+	assertStrAttr(t, record, "table", "orders")
+	assertStrAttr(t, record, "mysql.table.engine", "InnoDB")
+
+	for _, removed := range []string{
+		"mysql.table.row_count", "mysql.table.size.data_bytes",
+		"mysql.table.size.index_bytes", "mysql.table.size.total_bytes",
+	} {
+		_, present := record.Attributes().Get(removed)
+		assert.False(t, present, "%s is covered by metrics and must not be on the event", removed)
+	}
+
+	columns, ok := record.Attributes().Get("mysql.table.columns")
+	require.True(t, ok)
+	assert.Equal(t, 1, columns.Slice().Len())
+
+	indexes, ok := record.Attributes().Get("mysql.table.indexes")
+	require.True(t, ok)
+	require.Equal(t, 1, indexes.Slice().Len())
+	indexMap := indexes.Slice().At(0).Map()
+	nameVal, ok := indexMap.Get("name")
+	require.True(t, ok)
+	assert.Equal(t, "PRIMARY", nameVal.Str())
+
+	foreignKeys, ok := record.Attributes().Get("mysql.table.foreign_keys")
+	require.True(t, ok)
+	require.Equal(t, 1, foreignKeys.Slice().Len())
+	fkMap := foreignKeys.Slice().At(0).Map()
+	fkColumns, ok := fkMap.Get("column_names")
+	require.True(t, ok)
+	assert.Equal(t, "user_id", fkColumns.Str())
+}
+
+// A composite index (multiple key parts, same index name) must be grouped into one
+// entry with its columns ordered by seq_in_index, not reported as separate entries.
+func TestScrapeTableMetadataGroupsCompositeIndex(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "orders", engine: "InnoDB",
+				columns: `[{"name":"id","column_type":"int","nullable":"NO","ordinal_position":1}]`,
+				indexes: `[{"name":"idx_status_created","non_unique":1,"index_type":"BTREE","column_name":"created_at","seq_in_index":2},` +
+					`{"name":"idx_status_created","non_unique":1,"index_type":"BTREE","column_name":"status","seq_in_index":1}]`,
+				foreignKeys: "[]",
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	indexes, ok := record.Attributes().Get("mysql.table.indexes")
+	require.True(t, ok)
+	require.Equal(t, 1, indexes.Slice().Len(), "both key parts must group into a single index entry")
+
+	columnNames, ok := indexes.Slice().At(0).Map().Get("column_names")
+	require.True(t, ok)
+	assert.Equal(t, "status,created_at", columnNames.Str(), "columns must be ordered by seq_in_index, not JSON array order")
+}
+
+// A partitioned table's partitions, each with their own method/expression and
+// nested subpartitions, must be grouped client-side from the flat
+// INFORMATION_SCHEMA.PARTITIONS rows (one row per partition, or one row per subpartition
+// when subpartitioning is used) into one entry per partition.
+func TestScrapeTableMetadataGroupsPartitions(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "sales", engine: "InnoDB",
+				columns: `[{"name":"id","column_type":"int","nullable":"NO","ordinal_position":1}]`,
+				indexes: "[]", foreignKeys: "[]",
+				partitions: `[{"name":"p0","subpartition_name":"p0sp0","partition_ordinal_position":1,"subpartition_ordinal_position":1,` +
+					`"partition_method":"RANGE","subpartition_method":"HASH","partition_expression":"YEAR(sale_date)",` +
+					`"subpartition_expression":"id","partition_description":"2024"},` +
+					`{"name":"p0","subpartition_name":"p0sp1","partition_ordinal_position":1,"subpartition_ordinal_position":2,` +
+					`"partition_method":"RANGE","subpartition_method":"HASH","partition_expression":"YEAR(sale_date)",` +
+					`"subpartition_expression":"id","partition_description":"2024"}]`,
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	partitions, ok := record.Attributes().Get("mysql.table.partitions")
+	require.True(t, ok, "a partitioned table must report mysql.table.partitions")
+	require.Equal(t, 1, partitions.Slice().Len(), "both subpartition rows must group into a single partition entry")
+
+	partition := partitions.Slice().At(0).Map()
+	for _, removed := range []string{"table_rows", "data_length"} {
+		_, ok = partition.Get(removed)
+		assert.False(t, ok, "partition entry must not carry %s", removed)
+	}
+
+	subpartitions, ok := partition.Get("subpartitions")
+	require.True(t, ok)
+	assert.Equal(t, 2, subpartitions.Slice().Len())
+}
+
+// A functional index (MySQL 8.0.13+) has no plain column reference for that key part --
+// column_name comes back NULL -- so the indexed expression must be reported via a
+// separate expression field, or the index shows up with no indication of what it
+// actually indexes.
+func TestScrapeTableMetadataFunctionalIndexReportsExpression(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{
+				schemaName: "testdb", tableName: "users", engine: "InnoDB",
+				columns:     `[{"name":"email","column_type":"varchar(255)","nullable":"NO","ordinal_position":1}]`,
+				indexes:     `[{"name":"idx_email_lower","non_unique":1,"index_type":"BTREE","column_name":null,"seq_in_index":1,"expression":"lower(` + "`email`" + `)"}]`,
+				foreignKeys: "[]",
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	indexes, ok := record.Attributes().Get("mysql.table.indexes")
+	require.True(t, ok)
+	require.Equal(t, 1, indexes.Slice().Len())
+
+	expression, ok := indexes.Slice().At(0).Map().Get("expression")
+	require.True(t, ok, "functional index must report its indexed expression")
+	assert.Equal(t, "lower(`email`)", expression.Str())
+}
+
+// A table with no foreign keys/indexes gets COALESCE'd to the literal text "[]" by the
+// query, which must be reported as an empty list, not a parse error.
+func TestScrapeTableMetadataHandlesEmptyNestedData(t *testing.T) {
+	mc := &mockClient{
+		tableMetadataRows: []tableMetadataRow{
+			{schemaName: "testdb", tableName: "lookup", columns: "[]", indexes: "[]", foreignKeys: "[]"},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	record := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	for _, key := range []string{"mysql.table.columns", "mysql.table.indexes", "mysql.table.foreign_keys"} {
+		val, ok := record.Attributes().Get(key)
+		require.True(t, ok)
+		assert.Equal(t, 0, val.Slice().Len(), key)
+	}
+}
+
+func TestScrapeTableMetadataRespectsCollectionInterval(t *testing.T) {
+	mc := &mockClient{tableMetadataRows: []tableMetadataRow{{schemaName: "testdb", tableName: "orders"}}}
+	s := newTableMetadataScraper(t, mc)
+	s.config.TableMetadataCollection.CollectionInterval = time.Minute
+	clock := withClock(s)
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	require.Len(t, mc.tableMetadataCalls, 1)
+
+	clock.Advance(30 * time.Second)
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 0, logs.ResourceLogs().Len(), "scrape within the collection interval should be skipped")
+	assert.Len(t, mc.tableMetadataCalls, 1, "no query should run when the collection is skipped")
+}
+
+func TestScrapeViewMetadata(t *testing.T) {
+	mc := &mockClient{
+		viewMetadataRows: []viewMetadataRow{
+			{
+				schemaName: "testdb", viewName: "customer_order_summary",
+				definition:  "select `customer_id`,count(`order_id`) AS `order_count` from `orders` group by `customer_id`",
+				isUpdatable: false,
+				columns:     `[{"name":"customer_id","column_type":"int","nullable":"NO","ordinal_position":1}]`,
+			},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	require.Len(t, mc.viewMetadataCalls, 1)
+
+	records := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	require.Equal(t, 1, records.Len())
+	record := records.At(0)
+	assert.Equal(t, "db.server.view_metadata", record.EventName())
+	assertStrAttr(t, record, "table", "customer_order_summary")
+
+	updatable, ok := record.Attributes().Get("mysql.view.is_updatable")
+	require.True(t, ok)
+	assert.False(t, updatable.Bool())
+
+	columns, ok := record.Attributes().Get("mysql.table.columns")
+	require.True(t, ok)
+	assert.Equal(t, 1, columns.Slice().Len())
+}
+
 // TestScrapeTopQueriesNoSampleText verifies that when the mock reports MySQL 5.7
 // (which lacks query_sample_text), the top-query scrape returns rows with an
 // empty querySampleText and never calls explainQuery.
@@ -3510,4 +3871,888 @@ func TestSanitizeWaitTime(t *testing.T) {
 	t.Run("zero passes through unchanged", func(t *testing.T) {
 		assert.Equal(t, 0.0, scraper.sanitizeWaitTime(0))
 	})
+}
+
+func TestCapPlusOne(t *testing.T) {
+	assert.Equal(t, uint64(301), capPlusOne(300))
+	assert.Equal(t, uint64(math.MaxUint64), capPlusOne(math.MaxUint64), "a huge cap must not wrap to 0")
+}
+
+func testTableRows(prefix string, n int) []tableMetadataRow {
+	rows := make([]tableMetadataRow, 0, n)
+	for i := range n {
+		rows = append(rows, tableMetadataRow{
+			schemaName: prefix, tableName: prefix + "_t" + strconv.Itoa(i), engine: "InnoDB",
+			columns: "[]", indexes: "[]", foreignKeys: "[]", partitions: "[]",
+		})
+	}
+	return rows
+}
+
+func testViewRows(prefix string, n int) []viewMetadataRow {
+	rows := make([]viewMetadataRow, 0, n)
+	for i := range n {
+		rows = append(rows, viewMetadataRow{schemaName: prefix, viewName: prefix + "_v" + strconv.Itoa(i), definition: "select 1", columns: "[]"})
+	}
+	return rows
+}
+
+func logRecords(logs plog.Logs) []plog.LogRecord {
+	var out []plog.LogRecord
+	for i := range logs.ResourceLogs().Len() {
+		scopes := logs.ResourceLogs().At(i).ScopeLogs()
+		for j := range scopes.Len() {
+			recs := scopes.At(j).LogRecords()
+			for k := range recs.Len() {
+				out = append(out, recs.At(k))
+			}
+		}
+	}
+	return out
+}
+
+func recordsBySchema(logs plog.Logs) map[string]int {
+	counts := map[string]int{}
+	for _, r := range logRecords(logs) {
+		v, _ := r.Attributes().Get("db.namespace")
+		counts[v.Str()]++
+	}
+	return counts
+}
+
+func warnings(logs *observer.ObservedLogs) []observer.LoggedEntry {
+	return logs.FilterLevelExact(zapcore.WarnLevel).All()
+}
+
+func fieldString(e observer.LoggedEntry, key string) string {
+	return e.ContextMap()[key].(string)
+}
+
+func TestScrapeTableMetadataQueriesEachSchemaOnceInOrder(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{"a", "b", "c"}, tableMetadataRows: nil}
+	s := newTableMetadataScraper(t, mc)
+	s.config.TableMetadataCollection.MaxTables = 5
+	s.config.TableMetadataCollection.QueryTimeout = 7 * time.Second
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	require.Len(t, mc.tableMetadataCalls, 3)
+	for i, schema := range []string{"a", "b", "c"} {
+		assert.Equal(t, schema, mc.tableMetadataCalls[i].schema)
+		assert.Equal(t, uint64(6), mc.tableMetadataCalls[i].opts.limit, "limit is the cap plus one")
+		assert.Equal(t, 7*time.Second, mc.tableMetadataCalls[i].opts.queryTimeout)
+	}
+	assert.Equal(t, 1, mc.metadataSchemasCalls)
+}
+
+func TestScrapeTableMetadataCapIsPerSchema(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas: []string{"a", "b", "c"},
+		tableMetadataBySchema: map[string][]tableMetadataRow{
+			"a": testTableRows("a", 3), "b": testTableRows("b", 3), "c": testTableRows("c", 3),
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+	s.config.TableMetadataCollection.MaxTables = 2
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"a": 2, "b": 2, "c": 2}, recordsBySchema(logs))
+}
+
+func TestScrapeTableMetadataTruncationWarningNamesSchemaAndCap(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas: []string{"big", "exact", "small"},
+		tableMetadataBySchema: map[string][]tableMetadataRow{
+			"big": testTableRows("big", 3), "exact": testTableRows("exact", 2), "small": testTableRows("small", 1),
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+	s.config.TableMetadataCollection.MaxTables = 2
+	observed := withLogObserver(s)
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	warns := warnings(observed)
+	require.Len(t, warns, 1, "only the schema with more tables than the cap warns")
+	assert.Equal(t, "big", fieldString(warns[0], "schema"))
+	assert.Equal(t, uint64(2), warns[0].ContextMap()["max_tables"])
+}
+
+func TestScrapeTableMetadataEmptySchemaListWarns(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{}}
+	s := newTableMetadataScraper(t, mc)
+	observed := withLogObserver(s)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, logRecords(logs))
+	require.Len(t, warnings(observed), 1)
+	assert.Contains(t, warnings(observed)[0].Message, "no schemas are visible")
+}
+
+func TestScrapeTableMetadataZeroTablesWarnsAboutGrants(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{"a", "b", "c"}}
+	s := newTableMetadataScraper(t, mc)
+	observed := withLogObserver(s)
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	warns := warnings(observed)
+	require.Len(t, warns, 1, "one warning per run, not per schema")
+	assert.Contains(t, warns[0].Message, "REFERENCES")
+	assert.Contains(t, warns[0].Message, "SELECT")
+	assert.Equal(t, int64(3), warns[0].ContextMap()["schemas"])
+}
+
+func TestScrapeTableMetadataNoZeroWarningWhenTablesFoundOrSchemasFailed(t *testing.T) {
+	t.Run("one empty schema among populated ones", func(t *testing.T) {
+		mc := &mockClient{
+			metadataSchemas:       []string{"a", "empty"},
+			tableMetadataBySchema: map[string][]tableMetadataRow{"a": testTableRows("a", 1)},
+		}
+		s := newTableMetadataScraper(t, mc)
+		observed := withLogObserver(s)
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, warnings(observed))
+	})
+	t.Run("every schema failed", func(t *testing.T) {
+		mc := &mockClient{metadataSchemas: []string{"a", "b"}, tableMetadataErr: errors.New("boom")}
+		s := newTableMetadataScraper(t, mc)
+		observed := withLogObserver(s)
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+		assert.Empty(t, warnings(observed), "the error is reported instead of a misleading grant warning")
+	})
+}
+
+func TestScrapeTableMetadataQueryErrorIsPartialAndNamesSchema(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas: []string{"a", "b", "c"},
+		tableMetadataBySchema: map[string][]tableMetadataRow{
+			"a": testTableRows("a", 1), "c": testTableRows("c", 1),
+		},
+		tableMetadataErrBySchema: map[string]error{"b": errors.New("boom")},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.True(t, scrapererror.IsPartialScrapeError(err))
+	assert.Contains(t, err.Error(), `schema "b"`)
+	assert.Equal(t, map[string]int{"a": 1, "c": 1}, recordsBySchema(logs))
+}
+
+func TestScrapeTableMetadataMissingGrantIsCalledOut(t *testing.T) {
+	for _, number := range []uint16{1044, 1142, 1227} {
+		t.Run(strconv.Itoa(int(number)), func(t *testing.T) {
+			mc := &mockClient{tableMetadataErr: &mysql.MySQLError{Number: number, Message: "denied"}}
+			s := newTableMetadataScraper(t, mc)
+
+			_, err := s.scrapeTableMetadataFunc(t.Context())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "REFERENCES")
+			assert.Contains(t, err.Error(), "SELECT")
+			assert.Contains(t, err.Error(), `schema "testdb"`)
+		})
+	}
+}
+
+func TestScrapeTableMetadataListingErrorIsPartial(t *testing.T) {
+	mc := &mockClient{metadataSchemasErr: errors.New("boom")}
+	s := newTableMetadataScraper(t, mc)
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.True(t, scrapererror.IsPartialScrapeError(err))
+	assert.Empty(t, mc.tableMetadataCalls)
+}
+
+func TestScrapeTableMetadataMalformedJSONSkipsTableAndNamesIt(t *testing.T) {
+	rows := testTableRows("a", 2)
+	rows[0].columns = "{not json"
+	mc := &mockClient{tableMetadataRows: rows}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.True(t, scrapererror.IsPartialScrapeError(err))
+	assert.Contains(t, err.Error(), `table "a_t0"`)
+	assert.Len(t, logRecords(logs), 1, "only the malformed table is skipped")
+}
+
+func TestScrapeTableMetadataNullEngineRendersEmpty(t *testing.T) {
+	mc := &mockClient{tableMetadataRows: []tableMetadataRow{{schemaName: "testdb", tableName: "t", columns: "[]", indexes: "[]", foreignKeys: "[]", partitions: "[]"}}}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	records := logRecords(logs)
+	require.Len(t, records, 1)
+	assertStrAttr(t, records[0], "mysql.table.engine", "")
+	assertStrAttr(t, records[0], "mysql.table.row_format", "")
+	assertStrAttr(t, records[0], "mysql.table.create_time", "")
+}
+
+func TestScrapeTableMetadataCancelledBeforeStart(t *testing.T) {
+	mc := &mockClient{}
+	s := newTableMetadataScraper(t, mc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	logs, err := s.scrapeTableMetadataFunc(ctx)
+	require.ErrorContains(t, err, context.Canceled.Error())
+	assert.Empty(t, logRecords(logs))
+	assert.Zero(t, mc.metadataSchemasCalls)
+	assert.Empty(t, mc.tableMetadataCalls)
+}
+
+func TestScrapeTableMetadataCancelledBetweenSchemas(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mc := &mockClient{
+		metadataSchemas: []string{"a", "b"},
+		tableMetadataBySchema: map[string][]tableMetadataRow{
+			"a": testTableRows("a", 1), "b": testTableRows("b", 1),
+		},
+		onTableMetadata: func(schema string) {
+			if schema == "a" {
+				cancel()
+			}
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(ctx)
+	require.Error(t, err)
+	assert.True(t, scrapererror.IsPartialScrapeError(err))
+	require.Len(t, mc.tableMetadataCalls, 1, "schema b is not queried after the cancel")
+	assert.Equal(t, map[string]int{"a": 1}, recordsBySchema(logs), "what was read before the cancel is kept")
+
+	// The unreached schema is retried on the next tick, without re-emitting schema a.
+	mc.onTableMetadata = nil
+	logs, err = s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"b": 1}, recordsBySchema(logs))
+}
+
+func TestScrapeTableMetadataNilClient(t *testing.T) {
+	s := newTableMetadataScraper(t, &mockClient{})
+	s.sqlclient = nil
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+}
+
+func TestScrapeTableMetadataVersionGate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version *dbVersion
+		runs    bool
+	}{
+		{name: "MariaDB", version: new(mustDBVersion(t, "10.11.6-MariaDB"))},
+		{name: "MySQL 5.7", version: new(mustDBVersion(t, "5.7.44"))},
+		{name: "unknown version", version: &dbVersion{}},
+		{name: "MySQL 8.0.0", version: new(mustDBVersion(t, "8.0.0")), runs: true},
+		{name: "MySQL 8.4", version: new(mustDBVersion(t, "8.4.8")), runs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := &mockClient{dbVersionOverride: tc.version, tableMetadataRows: testTableRows("a", 1)}
+			s := newTableMetadataScraper(t, mc)
+			observed := withLogObserver(s)
+
+			logs, err := s.scrapeTableMetadataFunc(t.Context())
+			require.NoError(t, err, "an unsupported server is skipped, not failed")
+			if tc.runs {
+				assert.Len(t, logRecords(logs), 1)
+				assert.Empty(t, warnings(observed))
+				return
+			}
+			assert.Empty(t, logRecords(logs))
+			assert.Zero(t, mc.metadataSchemasCalls)
+			assert.Empty(t, mc.tableMetadataCalls)
+			warns := warnings(observed)
+			require.Len(t, warns, 1)
+			assert.Equal(t, "db.server.table_metadata", fieldString(warns[0], "event"))
+			assert.NotEmpty(t, fieldString(warns[0], "product"))
+			assert.NotEmpty(t, fieldString(warns[0], "version"))
+		})
+	}
+}
+
+func TestScrapeTableMetadataVersionGateWarnsOncePerInterval(t *testing.T) {
+	v := mustDBVersion(t, "10.11.6-MariaDB")
+	mc := &mockClient{dbVersionOverride: &v}
+	s := newTableMetadataScraper(t, mc)
+	clock := withClock(s)
+	observed := withLogObserver(s)
+
+	for range 3 {
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		clock.Advance(10 * time.Second)
+	}
+	assert.Len(t, warnings(observed), 1, "ticks inside the interval do not repeat the warning")
+
+	clock.Advance(10 * time.Minute)
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, warnings(observed), 2)
+}
+
+func TestScrapeTableMetadataPassesIndexExpressionFlagByVersion(t *testing.T) {
+	for version, want := range map[string]bool{"8.0.12": false, "8.0.13": true} {
+		t.Run(version, func(t *testing.T) {
+			v := mustDBVersion(t, version)
+			mc := &mockClient{dbVersionOverride: &v}
+			s := newTableMetadataScraper(t, mc)
+
+			_, err := s.scrapeTableMetadataFunc(t.Context())
+			require.NoError(t, err)
+			require.Len(t, mc.tableMetadataCalls, 1)
+			assert.Equal(t, want, mc.tableMetadataCalls[0].opts.includeIndexExpression)
+		})
+	}
+}
+
+func TestScrapeTableMetadataKeepsCompositeForeignKeyPairing(t *testing.T) {
+	rows := testTableRows("a", 1)
+	rows[0].foreignKeys = `[` +
+		`{"name":"fk","column_name":"b_col","referenced_table_schema":"a","referenced_table_name":"p","referenced_column_name":"y","ordinal_position":2,"update_rule":"RESTRICT","delete_rule":"CASCADE"},` +
+		`{"name":"fk","column_name":"a_col","referenced_table_schema":"a","referenced_table_name":"p","referenced_column_name":"x","ordinal_position":1,"update_rule":"RESTRICT","delete_rule":"CASCADE"}]`
+	mc := &mockClient{tableMetadataRows: rows}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	fks, ok := logRecords(logs)[0].Attributes().Get("mysql.table.foreign_keys")
+	require.True(t, ok)
+	fk := fks.Slice().At(0).Map()
+	cols, _ := fk.Get("column_names")
+	refCols, _ := fk.Get("referenced_column_names")
+	assert.Equal(t, "a_col,b_col", cols.Str())
+	assert.Equal(t, "x,y", refCols.Str(), "referenced columns follow the same order as the referencing columns")
+}
+
+func TestScrapeTableMetadataIntervalGating(t *testing.T) {
+	newScraper := func(t *testing.T) (*mySQLScraper, *mockClient, *fakeClock) {
+		mc := &mockClient{tableMetadataRows: testTableRows("a", 1)}
+		s := newTableMetadataScraper(t, mc)
+		s.config.TableMetadataCollection.CollectionInterval = 10 * time.Minute
+		return s, mc, withClock(s)
+	}
+
+	t.Run("runs on the first tick", func(t *testing.T) {
+		s, mc, _ := newScraper(t)
+		logs, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, logRecords(logs), 1)
+		assert.Len(t, mc.tableMetadataCalls, 1)
+	})
+	t.Run("skips within the interval and runs after it", func(t *testing.T) {
+		s, mc, clock := newScraper(t)
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+
+		clock.Advance(9*time.Minute + 59*time.Second)
+		logs, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, logRecords(logs))
+		assert.Len(t, mc.tableMetadataCalls, 1)
+
+		clock.Advance(time.Second)
+		logs, err = s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, logRecords(logs), 1)
+		assert.Len(t, mc.tableMetadataCalls, 2)
+	})
+	t.Run("interval zero runs every tick", func(t *testing.T) {
+		s, mc, clock := newScraper(t)
+		s.config.TableMetadataCollection.CollectionInterval = 0
+		for range 3 {
+			_, err := s.scrapeTableMetadataFunc(t.Context())
+			require.NoError(t, err)
+			clock.Advance(time.Second)
+		}
+		assert.Len(t, mc.tableMetadataCalls, 3)
+	})
+	t.Run("failed listing is retried after the spacing", func(t *testing.T) {
+		s, mc, clock := newScraper(t)
+		mc.metadataSchemasErr = errors.New("boom")
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+
+		mc.metadataSchemasErr = nil
+		clock.Advance(time.Minute)
+		logs, err := s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, logRecords(logs), 1)
+		assert.Equal(t, 2, mc.metadataSchemasCalls)
+	})
+}
+
+// A schema that failed is retried after the spacing; the schemas that already succeeded
+// are not queried or emitted again until the next interval.
+func TestScrapeTableMetadataRetriesOnlyFailedSchemas(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas: []string{"a", "b", "c"},
+		tableMetadataBySchema: map[string][]tableMetadataRow{
+			"a": testTableRows("a", 1), "b": testTableRows("b", 1), "c": testTableRows("c", 1),
+		},
+		tableMetadataErrBySchema: map[string]error{"b": errors.New("boom")},
+	}
+	s := newTableMetadataScraper(t, mc)
+	clock := withClock(s)
+
+	logs, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, map[string]int{"a": 1, "c": 1}, recordsBySchema(logs))
+
+	// Still failing: only b is queried again, nothing is emitted, no relisting.
+	clock.Advance(time.Minute)
+	mc.tableMetadataCalls = nil
+	logs, err = s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Empty(t, logRecords(logs))
+	require.Len(t, mc.tableMetadataCalls, 1)
+	assert.Equal(t, "b", mc.tableMetadataCalls[0].schema)
+	assert.Equal(t, 1, mc.metadataSchemasCalls)
+
+	// Recovered: b is emitted alone and the retry list is cleared.
+	delete(mc.tableMetadataErrBySchema, "b")
+	clock.Advance(time.Minute)
+	mc.tableMetadataCalls = nil
+	logs, err = s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"b": 1}, recordsBySchema(logs))
+
+	clock.Advance(time.Minute)
+	mc.tableMetadataCalls = nil
+	_, err = s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, mc.tableMetadataCalls, "nothing left to retry and the interval has not elapsed")
+}
+
+func TestScrapeViewMetadataQueriesEachSchemaOnceInOrder(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{"a", "b"}}
+	s := newTableMetadataScraper(t, mc)
+	s.config.ViewMetadataCollection.MaxViews = 5
+	s.config.ViewMetadataCollection.QueryTimeout = 9 * time.Second
+
+	_, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+
+	require.Len(t, mc.viewMetadataCalls, 2)
+	for i, schema := range []string{"a", "b"} {
+		assert.Equal(t, schema, mc.viewMetadataCalls[i].schema)
+		assert.Equal(t, uint64(6), mc.viewMetadataCalls[i].opts.limit)
+		assert.Equal(t, 9*time.Second, mc.viewMetadataCalls[i].opts.queryTimeout)
+	}
+}
+
+func TestScrapeViewMetadataCapIsPerSchemaAndWarns(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas: []string{"a", "b"},
+		viewMetadataBySchema: map[string][]viewMetadataRow{
+			"a": testViewRows("a", 3), "b": testViewRows("b", 2),
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+	s.config.ViewMetadataCollection.MaxViews = 2
+	observed := withLogObserver(s)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"a": 2, "b": 2}, recordsBySchema(logs))
+
+	warns := warnings(observed)
+	require.Len(t, warns, 1)
+	assert.Equal(t, "a", fieldString(warns[0], "schema"))
+	assert.Equal(t, uint64(2), warns[0].ContextMap()["max_views"])
+}
+
+func TestScrapeViewMetadataQueryErrorIsPartialAndNamesSchema(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas:         []string{"a", "b"},
+		viewMetadataBySchema:    map[string][]viewMetadataRow{"a": testViewRows("a", 1)},
+		viewMetadataErrBySchema: map[string]error{"b": &mysql.MySQLError{Number: 1142, Message: "denied"}},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.True(t, scrapererror.IsPartialScrapeError(err))
+	assert.Contains(t, err.Error(), `schema "b"`)
+	assert.Contains(t, err.Error(), "SHOW VIEW")
+	assert.Equal(t, map[string]int{"a": 1}, recordsBySchema(logs))
+}
+
+func TestScrapeViewMetadataCancelledBetweenSchemas(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mc := &mockClient{
+		metadataSchemas:      []string{"a", "b"},
+		viewMetadataBySchema: map[string][]viewMetadataRow{"a": testViewRows("a", 1), "b": testViewRows("b", 1)},
+		onViewMetadata: func(schema string) {
+			if schema == "a" {
+				cancel()
+			}
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeViewMetadataFunc(ctx)
+	require.Error(t, err)
+	require.Len(t, mc.viewMetadataCalls, 1)
+	assert.Equal(t, map[string]int{"a": 1}, recordsBySchema(logs))
+}
+
+func TestScrapeViewMetadataCancelledBeforeStart(t *testing.T) {
+	mc := &mockClient{}
+	s := newTableMetadataScraper(t, mc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := s.scrapeViewMetadataFunc(ctx)
+	require.ErrorContains(t, err, context.Canceled.Error())
+	assert.Zero(t, mc.metadataSchemasCalls)
+}
+
+func TestScrapeViewMetadataVersionGate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version *dbVersion
+		runs    bool
+	}{
+		{name: "MariaDB", version: new(mustDBVersion(t, "10.11.6-MariaDB"))},
+		{name: "MySQL 5.7", version: new(mustDBVersion(t, "5.7.44"))},
+		{name: "unknown version", version: &dbVersion{}},
+		{name: "MySQL 8.0.0", version: new(mustDBVersion(t, "8.0.0")), runs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := &mockClient{dbVersionOverride: tc.version, viewMetadataRows: testViewRows("a", 1)}
+			s := newTableMetadataScraper(t, mc)
+			observed := withLogObserver(s)
+
+			logs, err := s.scrapeViewMetadataFunc(t.Context())
+			require.NoError(t, err)
+			if tc.runs {
+				assert.Len(t, logRecords(logs), 1)
+				assert.Empty(t, warnings(observed))
+				return
+			}
+			assert.Empty(t, logRecords(logs))
+			assert.Empty(t, mc.viewMetadataCalls)
+			warns := warnings(observed)
+			require.Len(t, warns, 1)
+			assert.Equal(t, "db.server.view_metadata", fieldString(warns[0], "event"))
+		})
+	}
+}
+
+func TestScrapeViewMetadataHiddenFallbackFlagByVersion(t *testing.T) {
+	for version, want := range map[string]bool{"8.0.23": true, "8.0.24": false, "8.4.8": false} {
+		t.Run(version, func(t *testing.T) {
+			v := mustDBVersion(t, version)
+			mc := &mockClient{dbVersionOverride: &v}
+			s := newTableMetadataScraper(t, mc)
+
+			_, err := s.scrapeViewMetadataFunc(t.Context())
+			require.NoError(t, err)
+			require.Len(t, mc.viewMetadataCalls, 1)
+			assert.Equal(t, want, mc.viewMetadataCalls[0].opts.readHiddenDefinitions)
+		})
+	}
+}
+
+func TestScrapeViewMetadataEmptyDefinitionIsEmitted(t *testing.T) {
+	rows := testViewRows("a", 1)
+	rows[0].definition = ""
+	mc := &mockClient{viewMetadataRows: rows}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	records := logRecords(logs)
+	require.Len(t, records, 1)
+	assertStrAttr(t, records[0], "mysql.view.definition", "")
+}
+
+func TestScrapeViewMetadataNoWarningWhenSchemasHaveNoViews(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{"a", "b"}}
+	s := newTableMetadataScraper(t, mc)
+	observed := withLogObserver(s)
+
+	_, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, warnings(observed), "a schema without views is normal")
+}
+
+func TestScrapeViewMetadataMalformedColumnsSkipsViewAndNamesIt(t *testing.T) {
+	rows := testViewRows("a", 2)
+	rows[0].columns = "{not json"
+	mc := &mockClient{viewMetadataRows: rows}
+	s := newTableMetadataScraper(t, mc)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `view "a_v0"`)
+	assert.Len(t, logRecords(logs), 1)
+}
+
+func TestScrapeViewMetadataIntervalGatingAndRetry(t *testing.T) {
+	mc := &mockClient{metadataSchemas: []string{"a", "b"}, viewMetadataBySchema: map[string][]viewMetadataRow{
+		"a": testViewRows("a", 1), "b": testViewRows("b", 1),
+	}, viewMetadataErrBySchema: map[string]error{"b": errors.New("boom")}}
+	s := newTableMetadataScraper(t, mc)
+	s.config.ViewMetadataCollection.CollectionInterval = 10 * time.Minute
+	clock := withClock(s)
+
+	logs, err := s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, map[string]int{"a": 1}, recordsBySchema(logs))
+
+	// Only the failed schema is retried, after the spacing.
+	delete(mc.viewMetadataErrBySchema, "b")
+	clock.Advance(time.Minute)
+	mc.viewMetadataCalls = nil
+	logs, err = s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"b": 1}, recordsBySchema(logs))
+
+	// Then the event waits for the interval.
+	clock.Advance(time.Minute)
+	mc.viewMetadataCalls = nil
+	_, err = s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, mc.viewMetadataCalls)
+
+	clock.Advance(10 * time.Minute)
+	_, err = s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, mc.viewMetadataCalls, 2)
+}
+
+func TestScrapeViewMetadataFailedListingIsRetriedAfterSpacing(t *testing.T) {
+	mc := &mockClient{metadataSchemasErr: errors.New("boom")}
+	s := newTableMetadataScraper(t, mc)
+	clock := withClock(s)
+
+	_, err := s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+
+	clock.Advance(time.Minute)
+	_, err = s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, 2, mc.metadataSchemasCalls)
+}
+
+func TestMetadataRetrySpacing(t *testing.T) {
+	assert.Equal(t, time.Minute, metadataRetrySpacing(10*time.Minute))
+	assert.Equal(t, time.Minute, metadataRetrySpacing(time.Minute))
+	assert.Equal(t, 30*time.Second, metadataRetrySpacing(30*time.Second))
+	assert.Equal(t, time.Duration(0), metadataRetrySpacing(0))
+}
+
+// A failed schema is retried no more often than once a minute, measured by the clock.
+func TestScrapeTableMetadataRetryObeysSpacing(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas:          []string{"a", "b"},
+		tableMetadataBySchema:    map[string][]tableMetadataRow{"a": testTableRows("a", 1)},
+		tableMetadataErrBySchema: map[string]error{"b": errors.New("boom")},
+	}
+	s := newTableMetadataScraper(t, mc)
+	clock := withClock(s)
+	callsFor := func(schema string) int {
+		n := 0
+		for _, c := range mc.tableMetadataCalls {
+			if c.schema == schema {
+				n++
+			}
+		}
+		return n
+	}
+
+	_, err := s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	require.Equal(t, 1, callsFor("b"))
+
+	for range 5 {
+		clock.Advance(10 * time.Second)
+		_, err = s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err, "no retry inside the spacing, so nothing fails")
+	}
+	assert.Equal(t, 1, callsFor("b"))
+
+	clock.Advance(10 * time.Second) // one minute after the failure
+	_, err = s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, 2, callsFor("b"))
+
+	clock.Advance(59 * time.Second)
+	_, err = s.scrapeTableMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 2, callsFor("b"), "the spacing restarts after each failed retry")
+
+	clock.Advance(time.Second)
+	_, err = s.scrapeTableMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, 3, callsFor("b"))
+	assert.Equal(t, 1, callsFor("a"), "a succeeded once and is not queried again")
+}
+
+// Errors that retrying cannot fix wait for the next full interval.
+func TestScrapeTableMetadataPermissionErrorIsNotRetried(t *testing.T) {
+	for _, number := range []uint16{1044, 1045, 1142, 1227} {
+		t.Run(strconv.Itoa(int(number)), func(t *testing.T) {
+			mc := &mockClient{
+				metadataSchemas:          []string{"a", "b"},
+				tableMetadataBySchema:    map[string][]tableMetadataRow{"a": testTableRows("a", 1)},
+				tableMetadataErrBySchema: map[string]error{"b": &mysql.MySQLError{Number: number, Message: "denied"}},
+			}
+			s := newTableMetadataScraper(t, mc)
+			s.config.TableMetadataCollection.CollectionInterval = 10 * time.Minute
+			clock := withClock(s)
+
+			_, err := s.scrapeTableMetadataFunc(t.Context())
+			require.Error(t, err)
+			require.Len(t, mc.tableMetadataCalls, 2)
+
+			for range 9 {
+				clock.Advance(time.Minute)
+				_, err = s.scrapeTableMetadataFunc(t.Context())
+				require.NoError(t, err)
+			}
+			assert.Len(t, mc.tableMetadataCalls, 2, "no retry before the interval")
+
+			clock.Advance(time.Minute)
+			_, err = s.scrapeTableMetadataFunc(t.Context())
+			require.Error(t, err)
+			assert.Len(t, mc.tableMetadataCalls, 4, "the next full interval queries every schema again")
+		})
+	}
+}
+
+func TestScrapeTableMetadataListingErrorRetrySpacing(t *testing.T) {
+	t.Run("transient error is retried after the spacing", func(t *testing.T) {
+		mc := &mockClient{metadataSchemasErr: errors.New("boom")}
+		s := newTableMetadataScraper(t, mc)
+		clock := withClock(s)
+
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+		clock.Advance(30 * time.Second)
+		_, err = s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 1, mc.metadataSchemasCalls)
+
+		clock.Advance(30 * time.Second)
+		_, err = s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+		assert.Equal(t, 2, mc.metadataSchemasCalls)
+	})
+	t.Run("permission error waits for the interval", func(t *testing.T) {
+		mc := &mockClient{metadataSchemasErr: &mysql.MySQLError{Number: 1045, Message: "access denied"}}
+		s := newTableMetadataScraper(t, mc)
+		clock := withClock(s)
+
+		_, err := s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+		clock.Advance(9 * time.Minute)
+		_, err = s.scrapeTableMetadataFunc(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 1, mc.metadataSchemasCalls)
+
+		clock.Advance(time.Minute)
+		_, err = s.scrapeTableMetadataFunc(t.Context())
+		require.Error(t, err)
+		assert.Equal(t, 2, mc.metadataSchemasCalls)
+	})
+}
+
+func TestScrapeViewMetadataRetryObeysSpacingAndPermissionIsNotRetried(t *testing.T) {
+	mc := &mockClient{
+		metadataSchemas:      []string{"a", "b", "c"},
+		viewMetadataBySchema: map[string][]viewMetadataRow{"a": testViewRows("a", 1)},
+		viewMetadataErrBySchema: map[string]error{
+			"b": errors.New("boom"),
+			"c": &mysql.MySQLError{Number: 1142, Message: "denied"},
+		},
+	}
+	s := newTableMetadataScraper(t, mc)
+	clock := withClock(s)
+	count := func(schema string) int {
+		n := 0
+		for _, c := range mc.viewMetadataCalls {
+			if c.schema == schema {
+				n++
+			}
+		}
+		return n
+	}
+
+	_, err := s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+
+	clock.Advance(30 * time.Second)
+	_, err = s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, count("b"))
+
+	clock.Advance(30 * time.Second)
+	_, err = s.scrapeViewMetadataFunc(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, 2, count("b"))
+	assert.Equal(t, 1, count("c"), "the permission failure is not retried")
+	assert.Equal(t, 1, count("a"))
+}
+
+func TestScrapeViewMetadataPassesReportLimit(t *testing.T) {
+	mc := &mockClient{}
+	s := newTableMetadataScraper(t, mc)
+	s.config.ViewMetadataCollection.MaxViews = 7
+
+	_, err := s.scrapeViewMetadataFunc(t.Context())
+	require.NoError(t, err)
+	require.Len(t, mc.viewMetadataCalls, 1)
+	assert.Equal(t, uint64(7), mc.viewMetadataCalls[0].opts.reportLimit)
+	assert.Equal(t, uint64(8), mc.viewMetadataCalls[0].opts.limit)
+}
+
+// A failed definition fallback keeps the views, reports a partial error naming the schema
+// and view, and does not retry or re-emit the schema.
+func TestScrapeViewMetadataDefinitionFailureKeepsViews(t *testing.T) {
+	for name, cause := range map[string]error{
+		"other error":   errors.New("transient"),
+		"access denied": &mysql.MySQLError{Number: 1142, Message: "denied"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc := &mockClient{
+				metadataSchemas:           []string{"a", "b"},
+				viewMetadataBySchema:      map[string][]viewMetadataRow{"a": testViewRows("a", 2), "b": testViewRows("b", 1)},
+				viewMetadataErrBySchema:   map[string]error{"a": &viewDefinitionsError{views: []string{"a_v0", "a_v1"}, err: cause}},
+				viewMetadataKeepRowsOnErr: true,
+			}
+			s := newTableMetadataScraper(t, mc)
+			clock := withClock(s)
+
+			logs, err := s.scrapeViewMetadataFunc(t.Context())
+			require.Error(t, err)
+			assert.True(t, scrapererror.IsPartialScrapeError(err))
+			assert.Contains(t, err.Error(), `schema "a"`)
+			assert.Contains(t, err.Error(), `view "a_v0"`)
+			assert.Equal(t, map[string]int{"a": 2, "b": 1}, recordsBySchema(logs))
+
+			clock.Advance(5 * time.Minute)
+			mc.viewMetadataCalls = nil
+			logs, err = s.scrapeViewMetadataFunc(t.Context())
+			require.NoError(t, err)
+			assert.Empty(t, logRecords(logs))
+			assert.Empty(t, mc.viewMetadataCalls, "the schema was emitted and is not retried")
+		})
+	}
 }
