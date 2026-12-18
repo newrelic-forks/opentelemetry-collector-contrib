@@ -1416,11 +1416,17 @@ func replicaThreadRunningValue(status string) int64 {
 }
 
 func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererror.ScrapeErrors) {
-	queries, err := m.sqlclient.getTopQueries(m.config.TopQueryCollection.MaxQuerySampleCount, m.config.TopQueryCollection.LookbackTime, m.detectedVersion.supportsQuerySampleText())
+	queries, skipped, err := m.sqlclient.getTopQueries(m.config.TopQueryCollection.MaxQuerySampleCount, m.config.TopQueryCollection.LookbackTime, m.detectedVersion.supportsQuerySampleText())
 	if err != nil {
-		m.logger.Error("Failed to fetch top queries", zap.Error(err))
-		errs.AddPartial(1, err)
-		return
+		if len(queries) == 0 {
+			m.logger.Error("Failed to fetch top queries", zap.Error(err))
+			errs.AddPartial(1, err)
+			return
+		}
+		m.logger.Warn("some top query rows were skipped",
+			zap.Int("skipped_rows", skipped),
+			zap.Error(err))
+		errs.AddPartial(skipped, err)
 	}
 
 	sumTimerWaitNsDiff := make([]int64, len(queries))

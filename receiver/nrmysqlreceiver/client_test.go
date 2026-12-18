@@ -1085,10 +1085,47 @@ func TestGetTopQueriesOverflow(t *testing.T) {
 	defer db.Close()
 
 	c := &mySQLClient{client: db}
-	queries, err := c.getTopQueries(10, 60, true)
-	require.NoError(t, err, "NR-660610: overflow value must not cause a scan error after FLOOR fix")
+	queries, _, err := c.getTopQueries(10, 60, true)
+	require.NoError(t, err, "overflow value must not cause a scan error after FLOOR fix")
 	require.Len(t, queries, 1)
 	assert.Equal(t, postFloorNs, queries[0].sumTimerWaitNs)
+}
+
+var (
+	registerTopQueryBadRowDriverOnce sync.Once
+	sharedTopQueryBadRowDriver       *topQueryOverflowDriver
+)
+
+// TestGetTopQueriesSkipsBadRows verifies that when a row fails to scan, the
+// remaining good rows are still returned alongside an error.
+func TestGetTopQueriesSkipsBadRows(t *testing.T) {
+	const driverName = "nrmysql-topquery-badrow-test"
+	registerTopQueryBadRowDriverOnce.Do(func() {
+		sharedTopQueryBadRowDriver = &topQueryOverflowDriver{}
+		sql.Register(driverName, sharedTopQueryBadRowDriver)
+	})
+
+	newDB := func(t *testing.T, rows [][]driver.Value) *sql.DB {
+		t.Helper()
+		sharedTopQueryBadRowDriver.rows = rows
+		db, err := sql.Open(driverName, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+
+	db := newDB(t, [][]driver.Value{
+		{"db1", "d1", "SELECT 1", int64(5), int64(1000), "SELECT 1", int64(0), int64(0)},
+		{"db2", "d2", "SELECT 2", "not-a-number", int64(500), "SELECT 2", int64(0), int64(0)},
+		{"db3", "d3", "SELECT 3", int64(7), int64(2000), "SELECT 3", int64(0), int64(0)},
+	})
+	c := &mySQLClient{client: db}
+	queries, skipped, err := c.getTopQueries(10, 60, true)
+	require.Error(t, err, "scan error for the bad row should be returned")
+	assert.Equal(t, 1, skipped, "one bad row should be counted as skipped")
+	require.Len(t, queries, 2, "the two good rows must still be returned")
+	assert.Equal(t, "db1", queries[0].schemaName)
+	assert.Equal(t, "db3", queries[1].schemaName)
 }
 
 // TestIndexIoWaitsQueryColumnOrder guards against the mismatch fixed for index io_waits metrics:
