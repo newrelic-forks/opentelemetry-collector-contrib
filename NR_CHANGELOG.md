@@ -5,6 +5,12 @@ including confirmation of which breaking changes from [CHANGELOG.md](./CHANGELOG
 
 <!-- next version -->
 
+## Unreleased
+
+### 🧰 Bug fixes 🧰
+
+- `receiver/nrmysql`: Isolate per-row scan failures in top query collection so a single bad row no longer drops the whole batch.
+
 ## v0.166.1
 
 ### 🛑 Breaking changes 🛑
