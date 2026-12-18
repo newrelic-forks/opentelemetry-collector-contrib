@@ -342,15 +342,59 @@ receivers:
         enabled: true
       db.server.top_query:
         enabled: true
+      db.server.table_metadata:
+        enabled: true
+      db.server.view_metadata:
+        enabled: false
     query_sample_collection:
       max_rows_per_query: 100
     top_query_collection:
       max_rows_per_query: 100
       top_n_query: 100
       collection_interval: 60s
+    table_metadata_collection:
+      collection_interval: 10m
+      max_columns: 50
+      max_tables: 300
+      query_timeout: 60s
+    view_metadata_collection:
+      collection_interval: 10m
+      max_views: 1000
+      query_timeout: 60s
 ```
 
 The full list of settings exposed for this receiver are documented in [config.go](./config.go) with detailed sample configurations in [testdata/config.yaml](./testdata/config.yaml). TLS config is documented further under the [opentelemetry collector's configtls package](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/configtls/README.md).
+
+### Table and view metadata events
+
+`db.server.table_metadata` and `db.server.view_metadata` give an inventory of tables and
+views: columns, indexes and foreign keys for tables; columns and the SQL definition
+for views. Both events are off by default.
+
+- `table_metadata_collection` and `view_metadata_collection` each take `collection_interval`
+  (default `10m`) and `query_timeout` (default `60s`). Structure changes only on DDL, so
+  this runs on its own interval, apart from the metrics `collection_interval`. Databases
+  that succeeded are not emitted again before the next interval.
+- `max_tables` (default `300`) and `max_views` (default `1000`) cap the rows reported per
+  database in each collection, ordered by schema then name. When a cap is hit, one warning
+  naming the database and the cap is logged. `max_columns` (default `50`) keeps the first
+  columns of each table by position.
+- When enabled, `max_tables`, `max_views`, `max_columns` and `query_timeout` must be greater
+  than 0, and `collection_interval` must not be negative; `0` runs on every tick.
+- `db.server.table_metadata` is verified on PostgreSQL 12 or later; on older servers it is
+  skipped with a warning that names each database. `db.server.view_metadata` has no
+  version floor.
+- `CONNECT` on each database is the only grant these events need. A failure is reported
+  in the error for that database, and a missing grant is called out in it.
+- A database that fails is retried at the next tick, but no more often than once a minute
+  (or the collection interval, if shorter). A missing grant is not retried until the next
+  full collection. A query that exceeds `query_timeout` is reported as such.
+- When `databases` and `exclude_databases` are both empty, the managed-service databases
+  `alloydbadmin`, `alloydbmetadata`, `azure_maintenance`, `cloudsqladmin` and
+  `rdsadmin` are skipped. Setting `exclude_databases` replaces this default list instead of
+  adding to it, so list those databases there too if you still want them skipped. Naming a
+  database in `databases` collects it.
+- Extension-owned objects and the `pg_toast` and `pg_temp` schemas are not reported.
 
 ## Connection pool feature
 

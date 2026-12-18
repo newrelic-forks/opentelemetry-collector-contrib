@@ -4,11 +4,15 @@
 package postgresqlreceiver
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1154,4 +1158,362 @@ func TestGetIndexStatsRowsErr(t *testing.T) {
 	require.ErrorIs(t, err, iterErr)
 	assert.Len(t, stats, 1)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+var (
+	tableMetadataColumns = []string{
+		"table_id", "schema_name", "table_name", "columns", "indexes", "foreign_keys",
+		"table_owner", "schema_owner", "toast_table",
+	}
+	viewMetadataColumns = []string{"view_id", "schema_name", "view_name", "columns", "definition"}
+)
+
+const setTimeoutSQL = `SELECT set_config\('statement_timeout', \$1, true\)`
+
+// newMetadataMock returns a client over sqlmock using the regexp matcher.
+func newMetadataMock(t *testing.T) (*postgreSQLClient, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return &postgreSQLClient{client: db, closeFn: func() error { return nil }}, mock
+}
+
+// capturedQuery returns a client whose executed query text is stored in the
+// returned pointer, for asserting on SQL text.
+func capturedQuery(t *testing.T) (*postgreSQLClient, sqlmock.Sqlmock, *string) {
+	t.Helper()
+	var got string
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+		got = actual
+		return nil
+	})))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return &postgreSQLClient{client: db, closeFn: func() error { return nil }}, mock, &got
+}
+
+func expectTx(mock sqlmock.Sqlmock, timeoutMillis string) {
+	mock.ExpectBegin()
+	mock.ExpectExec(setTimeoutSQL).WithArgs(timeoutMillis).WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func TestGetTableMetadataSetsLocalTimeout(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 301, 50, time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTableMetadataPassesLimitAndMaxColumns(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "1000")
+	mock.ExpectQuery("pg_class").WithArgs(int64(301), int64(50)).WillReturnRows(sqlmock.NewRows(tableMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 301, 50, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTableMetadataQueryText(t *testing.T) {
+	c, mock, q := capturedQuery(t)
+	expectTxAny(mock)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(tableMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 10, 10, time.Second)
+	require.NoError(t, err)
+	assert.Contains(t, *q, `NOT LIKE 'pg\_toast%'`)
+	assert.Contains(t, *q, `NOT LIKE 'pg\_temp\_%'`)
+	assert.Contains(t, *q, "'name', c.relname")
+	assert.Contains(t, *q, "'name', con.conname")
+	assert.Contains(t, *q, "LIMIT $1")
+	assert.Contains(t, *q, "[1:$2::int]")
+	assert.Contains(t, *q, extensionOwnedFilter)
+	assert.NotContains(t, *q, "LEFT JOIN pg_depend")
+}
+
+func TestGetTableMetadataSubMillisecondTimeoutIsClamped(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "1")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 10, 50, 500*time.Microsecond)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func expectTxAny(mock sqlmock.Sqlmock) {
+	mock.ExpectBegin()
+	mock.ExpectExec("").WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func TestGetTableMetadataSuccess(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns).
+		AddRow(int64(1), "public", "a", "[]", "[]", "[]", "owner", "sowner", "pg_toast_1").
+		AddRow(int64(2), "public", "b", "[]", "[]", "[]", "", "", ""))
+	mock.ExpectRollback()
+
+	rows, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, tableMetadataRow{
+		tableID: 1, schemaName: "public", tableName: "a", columns: "[]", indexes: "[]", foreignKeys: "[]",
+		tableOwner: "owner", schemaOwner: "sowner", toastTable: "pg_toast_1",
+	}, rows[0])
+	assert.Equal(t, "b", rows[1].tableName)
+}
+
+func TestGetTableMetadataEmpty(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns))
+	mock.ExpectRollback()
+
+	rows, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestGetTableMetadataNullColumns(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	// The query coalesces owners and the toast table, so NULLs arrive as empty strings.
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns).
+		AddRow(int64(1), "public", "a", "[]", "[]", "[]", "", "", ""))
+	mock.ExpectRollback()
+
+	rows, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].tableOwner)
+	assert.Empty(t, rows[0].toastTable)
+}
+
+func TestGetTableMetadataNullValueIsScanError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns).
+		AddRow(int64(1), "public", "a", nil, "[]", "[]", "", "", "").
+		AddRow(int64(2), "public", "b", "[]", "[]", "[]", "", "", ""))
+	mock.ExpectRollback()
+
+	rows, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.Error(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "b", rows[0].tableName)
+}
+
+func TestGetTableMetadataScanError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(tableMetadataColumns).
+		AddRow("not-a-number", "public", "a", "[]", "[]", "[]", "", "", "").
+		AddRow(int64(2), "public", "b", "[]", "[]", "[]", "", "", ""))
+	mock.ExpectRollback()
+
+	rows, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.Error(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "b", rows[0].tableName)
+}
+
+func TestGetTableMetadataQueryError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnError(errors.New("boom"))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.ErrorContains(t, err, "boom")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTableMetadataBeginError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	mock.ExpectBegin().WillReturnError(errors.New("no tx"))
+
+	_, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.ErrorContains(t, err, "no tx")
+}
+
+func TestGetTableMetadataSetTimeoutError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(setTimeoutSQL).WillReturnError(errors.New("cannot set"))
+	mock.ExpectRollback()
+
+	_, err := c.getTableMetadata(t.Context(), 10, 50, time.Minute)
+	require.ErrorContains(t, err, "cannot set")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTableMetadataContextCancelled(t *testing.T) {
+	c, _ := newMetadataMock(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := c.getTableMetadata(ctx, 10, 50, time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGetViewMetadataSetsLocalTimeout(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "2000")
+	mock.ExpectQuery("pg_class").WithArgs(int64(1001)).WillReturnRows(sqlmock.NewRows(viewMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getViewMetadata(t.Context(), 1001, 2*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetViewMetadataSuccess(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(viewMetadataColumns).
+		AddRow(int64(7), "public", "v", "[]", "SELECT 1"))
+	mock.ExpectRollback()
+
+	rows, err := c.getViewMetadata(t.Context(), 10, time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, []tableMetadataRow{{tableID: 7, schemaName: "public", tableName: "v", columns: "[]", definition: "SELECT 1"}}, rows)
+}
+
+func TestGetViewMetadataEmpty(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(viewMetadataColumns))
+	mock.ExpectRollback()
+
+	rows, err := c.getViewMetadata(t.Context(), 10, time.Minute)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestGetViewMetadataScanError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnRows(sqlmock.NewRows(viewMetadataColumns).
+		AddRow("x", "public", "v1", "[]", "").
+		AddRow(int64(2), "public", "v2", "[]", "SELECT 2"))
+	mock.ExpectRollback()
+
+	rows, err := c.getViewMetadata(t.Context(), 10, time.Minute)
+	require.Error(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "v2", rows[0].tableName)
+}
+
+func TestGetViewMetadataQueryError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	expectTx(mock, "60000")
+	mock.ExpectQuery("pg_class").WillReturnError(errors.New("boom"))
+	mock.ExpectRollback()
+
+	_, err := c.getViewMetadata(t.Context(), 10, time.Minute)
+	require.ErrorContains(t, err, "boom")
+}
+
+func TestGetViewMetadataQueryText(t *testing.T) {
+	c, mock, q := capturedQuery(t)
+	expectTxAny(mock)
+	mock.ExpectQuery("").WillReturnRows(sqlmock.NewRows(viewMetadataColumns))
+	mock.ExpectRollback()
+
+	_, err := c.getViewMetadata(t.Context(), 10, time.Second)
+	require.NoError(t, err)
+	assert.Contains(t, *q, `NOT LIKE 'pg\_toast%'`)
+	assert.Contains(t, *q, `NOT LIKE 'pg\_temp\_%'`)
+	assert.NotContains(t, *q, "pg_partition_tree")
+	assert.Contains(t, *q, extensionOwnedFilter)
+	assert.NotContains(t, *q, "LEFT JOIN pg_depend")
+}
+
+func TestParseTableMetadataIndexesIncludesName(t *testing.T) {
+	got, err := parseTableMetadataIndexes(`[{"name":"idx_a","definition":"CREATE INDEX idx_a ON t (a)","is_unique":true}]`)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	entry := got[0].(map[string]any)
+	assert.Equal(t, "idx_a", entry["name"])
+	assert.Equal(t, "CREATE INDEX idx_a ON t (a)", entry["definition"])
+	assert.Equal(t, true, entry["is_unique"])
+}
+
+func TestParseTableMetadataForeignKeysNameAndDefinition(t *testing.T) {
+	got, err := parseTableMetadataForeignKeys(`[{"name":"fk_a","definition":"FOREIGN KEY (a) REFERENCES t(id)"}]`)
+	require.NoError(t, err)
+	assert.Equal(t, []any{map[string]any{"name": "fk_a", "definition": "FOREIGN KEY (a) REFERENCES t(id)"}}, got)
+}
+
+func TestParseTableMetadataForeignKeysEmptyAndInvalid(t *testing.T) {
+	got, err := parseTableMetadataForeignKeys("")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	_, err = parseTableMetadataForeignKeys(`["bare string"]`)
+	require.Error(t, err)
+
+	_, err = parseTableMetadataForeignKeys("{")
+	require.Error(t, err)
+}
+
+func TestGetServerVersionNum(t *testing.T) {
+	tests := []struct {
+		name    string
+		row     any
+		want    int
+		wantErr bool
+	}{
+		{name: "success", row: "160002", want: 160002},
+		{name: "not a number", row: "abc", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, mock := newMetadataMock(t)
+			mock.ExpectQuery("SHOW server_version_num").WillReturnRows(sqlmock.NewRows([]string{"server_version_num"}).AddRow(tc.row))
+			got, err := c.getServerVersionNum(t.Context())
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestGetServerVersionNumQueryError(t *testing.T) {
+	c, mock := newMetadataMock(t)
+	mock.ExpectQuery("SHOW server_version_num").WillReturnError(errors.New("boom"))
+	_, err := c.getServerVersionNum(t.Context())
+	require.ErrorContains(t, err, "boom")
+}
+
+func TestIsQueryCanceled(t *testing.T) {
+	assert.True(t, isQueryCanceled(&pq.Error{Code: "57014"}))
+	assert.True(t, isQueryCanceled(fmt.Errorf("wrapped: %w", &pq.Error{Code: "57014"})))
+	assert.False(t, isQueryCanceled(&pq.Error{Code: "42501"}))
+	assert.False(t, isQueryCanceled(errors.New("plain")))
+}
+
+func TestIsInsufficientPrivilege(t *testing.T) {
+	assert.True(t, isInsufficientPrivilege(&pq.Error{Code: "42501"}))
+	assert.False(t, isInsufficientPrivilege(&pq.Error{Code: "42P01"}))
+	assert.False(t, isInsufficientPrivilege(errors.New("plain")))
+	assert.False(t, isInsufficientPrivilege(nil))
+	assert.True(t, isInsufficientPrivilege(fmt.Errorf("wrapped: %w", &pq.Error{Code: "42501"})))
+}
+
+func TestClampToInt64(t *testing.T) {
+	assert.Equal(t, int64(5), clampUintToInt64(5))
+	assert.Equal(t, int64(1<<31-1), clampUintToInt64(^uint(0)))
 }

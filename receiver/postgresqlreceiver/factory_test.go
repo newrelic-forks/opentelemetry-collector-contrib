@@ -108,3 +108,35 @@ func TestCreateDefaultConfig(t *testing.T) {
 
 	assert.Equal(t, "postgres", defaultCfg.ConnectDatabase)
 }
+
+func TestCreateDefaultConfigMetadata(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	assert.Equal(t, 10*time.Minute, cfg.TableMetadataCollection.CollectionInterval)
+	assert.Equal(t, time.Minute, cfg.TableMetadataCollection.QueryTimeout)
+	assert.Equal(t, uint(300), cfg.TableMetadataCollection.MaxTables)
+	assert.Equal(t, uint(50), cfg.TableMetadataCollection.MaxColumns)
+	assert.Equal(t, 10*time.Minute, cfg.ViewMetadataCollection.CollectionInterval)
+	assert.Equal(t, time.Minute, cfg.ViewMetadataCollection.QueryTimeout)
+	assert.Equal(t, uint(1000), cfg.ViewMetadataCollection.MaxViews)
+}
+
+func TestCreateLogsReceiverMetadataEvents(t *testing.T) {
+	for name, enable := range map[string]func(*Config){
+		"both": func(c *Config) {
+			c.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = true
+			c.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = true
+		},
+		"table only": func(c *Config) { c.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = true },
+		"view only":  func(c *Config) { c.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Username = "otel"
+			cfg.Password = "otel"
+			enable(cfg)
+			r, err := NewFactory().CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
+			require.NoError(t, err)
+			require.NotNil(t, r)
+		})
+	}
+}

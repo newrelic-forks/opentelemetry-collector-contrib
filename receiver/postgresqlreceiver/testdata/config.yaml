@@ -37,3 +37,12 @@ postgresql/all:
     max_lifetime: 1m
     max_idle: 5
     max_open: 10
+  table_metadata_collection:
+    collection_interval: 900s
+    max_columns: 20
+    max_tables: 500
+    query_timeout: 30s
+  view_metadata_collection:
+    collection_interval: 900s
+    max_views: 2000
+    query_timeout: 45s

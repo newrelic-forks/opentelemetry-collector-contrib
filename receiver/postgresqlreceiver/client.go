@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -65,6 +66,9 @@ type client interface {
 	getBackends(ctx context.Context, databases []string, grouping backendGrouping) (map[databaseName][]backendStateCount, error)
 	getDatabaseSize(ctx context.Context, databases []string) (map[databaseName]int64, error)
 	getDatabaseTableMetrics(ctx context.Context, db string) (map[tableIdentifier]tableStats, error)
+	getTableMetadata(ctx context.Context, limit, maxColumns int64, timeout time.Duration) ([]tableMetadataRow, error)
+	getViewMetadata(ctx context.Context, limit int64, timeout time.Duration) ([]tableMetadataRow, error)
+	getServerVersionNum(ctx context.Context) (int, error)
 	getBlocksReadByTable(ctx context.Context, db string) (map[tableIdentifier]tableIOStats, error)
 	getTableCount(ctx context.Context) (int64, error)
 	getReplicationStats(ctx context.Context) ([]replicationStats, error)
@@ -929,6 +933,348 @@ WHERE l.relation IS NULL;`
 		}
 	}
 	return ts, multierr.Append(errors, rows.Err())
+}
+
+// tableMetadataColumn mirrors one element of the columns JSON array produced by the
+// table and view metadata queries.
+type tableMetadataColumn struct {
+	Name     string `json:"name"`
+	DataType string `json:"data_type"`
+	Nullable bool   `json:"nullable"`
+	Default  string `json:"default"`
+}
+
+// parseTableMetadataColumns decodes the columns JSON array. The queries coalesce an
+// absent array to '[]'; an empty string is still tolerated.
+func parseTableMetadataColumns(raw string) ([]any, error) {
+	if raw == "" {
+		return []any{}, nil
+	}
+	var columns []tableMetadataColumn
+	if err := json.Unmarshal([]byte(raw), &columns); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(columns))
+	for i := range columns {
+		col := &columns[i]
+		entry := map[string]any{
+			"name":      col.Name,
+			"data_type": col.DataType,
+			"nullable":  col.Nullable,
+		}
+		if col.Default != "" {
+			entry["default"] = col.Default
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+// tableMetadataIndex mirrors one element of the indexes JSON array produced by the
+// table metadata query.
+type tableMetadataIndex struct {
+	Definition  string `json:"definition"`
+	IsCheckxmin bool   `json:"is_checkxmin"`
+	IsClustered bool   `json:"is_clustered"`
+	IsExclusion bool   `json:"is_exclusion"`
+	IsImmediate bool   `json:"is_immediate"`
+	IsLive      bool   `json:"is_live"`
+	IsPartial   bool   `json:"is_partial"`
+	IsReady     bool   `json:"is_ready"`
+	IsReplident bool   `json:"is_replident"`
+	IsUnique    bool   `json:"is_unique"`
+	IsValid     bool   `json:"is_valid"`
+	Name        string `json:"name"`
+}
+
+// parseTableMetadataIndexes decodes the indexes JSON array.
+func parseTableMetadataIndexes(raw string) ([]any, error) {
+	if raw == "" {
+		return []any{}, nil
+	}
+	var indexes []tableMetadataIndex
+	if err := json.Unmarshal([]byte(raw), &indexes); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(indexes))
+	for i := range indexes {
+		idx := &indexes[i]
+		result = append(result, map[string]any{
+			"definition":   idx.Definition,
+			"is_checkxmin": idx.IsCheckxmin,
+			"is_clustered": idx.IsClustered,
+			"is_exclusion": idx.IsExclusion,
+			"is_immediate": idx.IsImmediate,
+			"is_live":      idx.IsLive,
+			"is_partial":   idx.IsPartial,
+			"is_ready":     idx.IsReady,
+			"is_replident": idx.IsReplident,
+			"is_unique":    idx.IsUnique,
+			"is_valid":     idx.IsValid,
+			"name":         idx.Name,
+		})
+	}
+	return result, nil
+}
+
+// tableMetadataForeignKey mirrors one element of the foreign keys JSON array.
+type tableMetadataForeignKey struct {
+	Definition string `json:"definition"`
+	Name       string `json:"name"`
+}
+
+// parseTableMetadataForeignKeys decodes the foreign keys JSON array into name and
+// definition entries.
+func parseTableMetadataForeignKeys(raw string) ([]any, error) {
+	if raw == "" {
+		return []any{}, nil
+	}
+	var keys []tableMetadataForeignKey
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(keys))
+	for _, k := range keys {
+		result = append(result, map[string]any{
+			"definition": k.Definition,
+			"name":       k.Name,
+		})
+	}
+	return result, nil
+}
+
+// tableMetadataRow is the common shape scanned from the table and view metadata
+// queries; fields a query does not produce stay at their zero value.
+type tableMetadataRow struct {
+	tableID     int64
+	schemaName  string
+	tableName   string
+	columns     string
+	indexes     string
+	foreignKeys string
+	definition  string
+	tableOwner  string
+	schemaOwner string
+	toastTable  string
+}
+
+// extensionOwnedFilter excludes objects that belong to an extension. It is shared by
+// the table and view queries, which alias pg_class as c.
+const extensionOwnedFilter = `NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')`
+
+// queryTimeoutGrace lets the server-side statement timeout fire first, so the
+// client-side deadline only matters when the network is stuck.
+const queryTimeoutGrace = 5 * time.Second
+
+// clampUintToInt64 converts a configured cap to a bound argument without overflow;
+// the cap plus one row is requested, so it stays well below int64 limits.
+func clampUintToInt64(v uint) int64 {
+	return int64(min(v, math.MaxInt32))
+}
+
+// queryInTx runs one read-only query inside a transaction whose statement_timeout is
+// set with a transaction-local setting, so it cannot leak into a pooled connection.
+func (c *postgreSQLClient) queryInTx(ctx context.Context, timeout time.Duration, query string, args []any, scan func(*sql.Rows) error) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout+queryTimeoutGrace)
+	defer cancel()
+
+	tx, err := c.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	// Nothing is written, so rollback is the cheapest way to end the transaction.
+	defer func() { _ = tx.Rollback() }()
+
+	// statement_timeout 0 means no limit, so a sub-millisecond timeout is raised to 1ms.
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('statement_timeout', $1, true)", strconv.FormatInt(max(timeout.Milliseconds(), 1), 10)); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return scan(rows)
+}
+
+// getTableMetadata returns up to limit tables of the connected database, ordered by
+// schema then name, one row per table. Declarative partitions are rolled up into
+// their parent; legacy inheritance children are reported as their own rows.
+// Extension-owned objects and system, toast and temporary schemas are excluded.
+// maxColumns bounds the columns array of each table.
+func (c *postgreSQLClient) getTableMetadata(ctx context.Context, limit, maxColumns int64, timeout time.Duration) ([]tableMetadataRow, error) {
+	query := `
+WITH roots AS (
+    SELECT c.oid, c.relname AS table_name, n.nspname AS schema_name
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'f')
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      AND n.nspname NOT LIKE 'pg\_toast%'
+      AND n.nspname NOT LIKE 'pg\_temp\_%'
+      AND ` + extensionOwnedFilter + `
+      AND NOT c.relispartition
+    ORDER BY n.nspname, c.relname
+    LIMIT $1
+),
+columns_agg AS (
+    SELECT a.attrelid AS table_id,
+        to_json((array_agg(json_build_object(
+            'name', a.attname,
+            'data_type', format_type(a.atttypid, a.atttypmod),
+            'nullable', NOT a.attnotnull,
+            'default', pg_get_expr(ad.adbin, ad.adrelid)
+        ) ORDER BY a.attnum))[1:$2::int]) AS columns
+    FROM pg_attribute a
+    JOIN roots s ON s.oid = a.attrelid
+    LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    GROUP BY a.attrelid
+),
+indexes_agg AS (
+    SELECT ix.indrelid AS table_id,
+        json_agg(json_build_object(
+            'definition', pg_get_indexdef(c.oid),
+            'is_checkxmin', ix.indcheckxmin,
+            'is_clustered', ix.indisclustered,
+            'is_exclusion', ix.indisexclusion,
+            'is_immediate', ix.indimmediate,
+            'is_live', ix.indislive,
+            'is_partial', ix.indpred IS NOT NULL,
+            'is_ready', ix.indisready,
+            'is_replident', ix.indisreplident,
+            'is_unique', ix.indisunique,
+            'is_valid', ix.indisvalid,
+            'name', c.relname
+        ) ORDER BY c.relname) AS indexes
+    FROM pg_index ix
+    JOIN pg_class c ON c.oid = ix.indexrelid
+    JOIN roots s ON s.oid = ix.indrelid
+    GROUP BY ix.indrelid
+),
+foreign_keys_agg AS (
+    SELECT con.conrelid AS table_id,
+        json_agg(json_build_object(
+            'definition', pg_get_constraintdef(con.oid),
+            'name', con.conname
+        ) ORDER BY con.conname) AS foreign_keys
+    FROM pg_constraint con
+    JOIN roots s ON s.oid = con.conrelid
+    WHERE con.contype = 'f'
+    GROUP BY con.conrelid
+)
+SELECT
+    s.oid, s.schema_name, s.table_name,
+    COALESCE(ca.columns::text, '[]'),
+    COALESCE(ia.indexes::text, '[]'),
+    COALESCE(fka.foreign_keys::text, '[]'),
+    COALESCE(ro.rolname, ''), COALESCE(sro.rolname, ''), COALESCE(toast.relname, '')
+FROM roots s
+LEFT JOIN columns_agg ca ON ca.table_id = s.oid
+LEFT JOIN indexes_agg ia ON ia.table_id = s.oid
+LEFT JOIN foreign_keys_agg fka ON fka.table_id = s.oid
+LEFT JOIN pg_class tc ON tc.oid = s.oid
+LEFT JOIN pg_roles ro ON ro.oid = tc.relowner
+LEFT JOIN pg_namespace sn ON sn.nspname = s.schema_name
+LEFT JOIN pg_roles sro ON sro.oid = sn.nspowner
+LEFT JOIN pg_class toast ON toast.oid = tc.reltoastrelid
+ORDER BY s.schema_name, s.table_name;`
+
+	var results []tableMetadataRow
+	err := c.queryInTx(ctx, timeout, query, []any{limit, maxColumns}, func(rows *sql.Rows) error {
+		var errs error
+		for rows.Next() {
+			var r tableMetadataRow
+			if err := rows.Scan(&r.tableID, &r.schemaName, &r.tableName, &r.columns, &r.indexes, &r.foreignKeys,
+				&r.tableOwner, &r.schemaOwner, &r.toastTable); err != nil {
+				errs = multierr.Append(errs, fmt.Errorf("%w: %w", errMetadataRowScan, err))
+				continue
+			}
+			results = append(results, r)
+		}
+		return multierr.Append(errs, rows.Err())
+	})
+	return results, err
+}
+
+// getViewMetadata returns up to limit views of the connected database, ordered by
+// schema then name, with their columns and SQL definition. Extension-owned views and
+// system, toast and temporary schemas are excluded.
+func (c *postgreSQLClient) getViewMetadata(ctx context.Context, limit int64, timeout time.Duration) ([]tableMetadataRow, error) {
+	query := `
+WITH views AS (
+    SELECT c.oid, c.relname AS view_name, n.nspname AS schema_name
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'v'
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      AND n.nspname NOT LIKE 'pg\_toast%'
+      AND n.nspname NOT LIKE 'pg\_temp\_%'
+      AND ` + extensionOwnedFilter + `
+    ORDER BY n.nspname, c.relname
+    LIMIT $1
+),
+columns_agg AS (
+    SELECT a.attrelid AS table_id,
+        json_agg(json_build_object(
+            'name', a.attname,
+            'data_type', format_type(a.atttypid, a.atttypmod),
+            'nullable', NOT a.attnotnull,
+            'default', pg_get_expr(ad.adbin, ad.adrelid)
+        ) ORDER BY a.attnum) AS columns
+    FROM pg_attribute a
+    JOIN views v ON v.oid = a.attrelid
+    LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    GROUP BY a.attrelid
+)
+SELECT v.oid, v.schema_name, v.view_name, COALESCE(ca.columns::text, '[]'), COALESCE(pg_get_viewdef(v.oid, true), '')
+FROM views v
+LEFT JOIN columns_agg ca ON ca.table_id = v.oid
+ORDER BY v.schema_name, v.view_name;`
+
+	var results []tableMetadataRow
+	err := c.queryInTx(ctx, timeout, query, []any{limit}, func(rows *sql.Rows) error {
+		var errs error
+		for rows.Next() {
+			var r tableMetadataRow
+			if err := rows.Scan(&r.tableID, &r.schemaName, &r.tableName, &r.columns, &r.definition); err != nil {
+				errs = multierr.Append(errs, fmt.Errorf("%w: %w", errMetadataRowScan, err))
+				continue
+			}
+			results = append(results, r)
+		}
+		return multierr.Append(errs, rows.Err())
+	})
+	return results, err
+}
+
+// getServerVersionNum returns server_version_num, e.g. 160002 for 16.2.
+func (c *postgreSQLClient) getServerVersionNum(ctx context.Context) (int, error) {
+	var raw string
+	if err := c.client.QueryRowContext(ctx, "SHOW server_version_num;").Scan(&raw); err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("unexpected server_version_num %q: %w", raw, err)
+	}
+	return n, nil
+}
+
+// isQueryCanceled reports whether err is the server canceling a statement, which is
+// what statement_timeout does.
+func isQueryCanceled(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "57014"
+}
+
+// isInsufficientPrivilege reports whether err is a missing-grant error from the server.
+func isInsufficientPrivilege(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "42501"
 }
 
 type tableIOStats struct {
