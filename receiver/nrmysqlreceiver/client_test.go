@@ -1093,7 +1093,7 @@ func TestGetTopQueriesOverflow(t *testing.T) {
 
 // TestGetQuerySamplesTimerStartFloorDivision verifies that querySample.tmpl uses
 // FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) to convert the raw BIGINT UNSIGNED
-// picosecond timer to nanoseconds before scanning into int64 (NR-665151).
+// picosecond timer to nanoseconds before scanning into int64.
 func TestGetQuerySamplesTimerStartFloorDivision(t *testing.T) {
 	assert.Contains(t, querySampleTemplate, "FLOOR(COALESCE(statement.TIMER_START, 0) / 1000)",
 		"querySample.tmpl must use FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) to prevent uint64 overflow")
@@ -1106,7 +1106,7 @@ var (
 	sharedQuerySampleBadRowDriver         *querySampleBadRowDriver
 )
 
-// TestGetQuerySamplesTimerStartOverflow verifies that NR-665151 is resolved: a
+// TestGetQuerySamplesTimerStartOverflow verifies that a
 // TIMER_START value exceeding math.MaxInt64 (valid BIGINT UNSIGNED in MySQL) no
 // longer causes a scan error. FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) in
 // SQL returns a signed BIGINT that always fits in int64.
@@ -1117,7 +1117,7 @@ func TestGetQuerySamplesTimerStartOverflow(t *testing.T) {
 		sql.Register(driverName, sharedQuerySampleOverflowDriver)
 	})
 
-	// 12848607048633536000 is the customer's real overflow value (NR-665151):
+	// 12848607048633536000 is the customer's real overflow value:
 	// it exceeds math.MaxInt64 (9223372036854775807). FLOOR(.../ 1000) = 12848607048633536,
 	// which fits in int64. We inject the post-FLOOR nanosecond value to simulate
 	// the fixed SQL query.
@@ -1137,13 +1137,13 @@ func TestGetQuerySamplesTimerStartOverflow(t *testing.T) {
 
 	c := &mySQLClient{client: db}
 	samples, err := c.getQuerySamples(10, false, false)
-	require.NoError(t, err, "NR-665151: overflow TIMER_START must not cause a scan error after FLOOR fix")
+	require.NoError(t, err, "overflow TIMER_START must not cause a scan error after FLOOR fix")
 	require.Len(t, samples, 1)
 	assert.Equal(t, postFloorNs, samples[0].statementTimerStart)
 }
 
 // TestGetQuerySamplesBadRowIsolation verifies that a scan error on one row does not
-// discard the whole query-sample batch (NR-665151).
+// discard the whole query-sample batch.
 func TestGetQuerySamplesBadRowIsolation(t *testing.T) {
 	const driverName = "nrmysql-querysample-badrow-test"
 	registerQuerySampleBadRowDriverOnce.Do(func() {

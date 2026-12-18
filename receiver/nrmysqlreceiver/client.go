@@ -457,7 +457,7 @@ type querySample struct {
 	// statementTimerStart is TIMER_START / 1000 from events_statements_current:
 	// a monotonically increasing nanosecond counter (not wall-clock time) that
 	// changes only when a new statement begins on this thread. Divided in SQL
-	// to prevent int64 overflow after ~107 days of uptime (NR-665151).
+	// to prevent int64 overflow after ~107 days of uptime.
 	statementTimerStart int64
 	// blockerDetails is the raw "[{\"thread_id\":..,\"session_id\":..}, ...]" JSON
 	// array produced by querySample.tmpl — one entry per concurrent InnoDB
@@ -1412,7 +1412,7 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 
 	var samples []querySample
 	// scanErrs collects per-row scan failures so a single malformed row does
-	// not abort the whole batch (NR-665151). We return them joined alongside
+	// not abort the whole batch. We return them joined alongside
 	// the partial result, letting the caller log/surface the mismatch without
 	// discarding the samples that did scan cleanly.
 	var scanErrs []error
@@ -1471,7 +1471,7 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 		}
 		if err := rows.Scan(dest...); err != nil {
 			// Skip the bad row rather than aborting the whole batch
-			// (NR-665151), but record the error so a schema/driver mismatch
+			//, but record the error so a schema/driver mismatch
 			// that fails every row does not leave the caller with "no
 			// samples" and nothing in the logs.
 			scanErrs = append(scanErrs, fmt.Errorf("scan query sample row: %w", err))
