@@ -1301,7 +1301,7 @@ func (c *mySQLClient) getTopQueries(topNValue, lookbackTime uint64, supportsSamp
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return topQueries, len(scanErrs), errors.Join(append(scanErrs, err)...)
 	}
 
 	return topQueries, len(scanErrs), errors.Join(scanErrs...)
