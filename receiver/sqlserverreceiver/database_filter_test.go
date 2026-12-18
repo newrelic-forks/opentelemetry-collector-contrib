@@ -133,7 +133,7 @@ func TestDatabaseFilteredQueries(t *testing.T) {
 		{
 			name:      "query sample",
 			query:     getSQLServerQuerySamplesQuery(),
-			condition: "AND r.session_id != @@SPID AND LOWER(ISNULL(DB_NAME(r.database_id), N'')) NOT IN (@excludeDatabase0);",
+			condition: "AND r.session_id != @@SPID AND LOWER(ISNULL(DB_NAME(r.database_id), N'')) NOT IN (@excludeDatabase0)\nOPTION (FORCE ORDER);",
 		},
 		{
 			name:      "top procedure",
