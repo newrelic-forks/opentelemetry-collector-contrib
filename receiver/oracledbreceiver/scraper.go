@@ -401,6 +401,14 @@ var (
 	oracleProcedureSourceSQL string
 	//go:embed templates/oracleProcedureSourceCDBSql.tmpl
 	oracleProcedureSourceCDBSQL string
+	//go:embed templates/oracleTableMetadataSql.tmpl
+	oracleTableMetadataSQL string
+	//go:embed templates/oracleTableMetadataCDBSql.tmpl
+	oracleTableMetadataCDBSQL string
+	//go:embed templates/oracleViewMetadataSql.tmpl
+	oracleViewMetadataSQL string
+	//go:embed templates/oracleViewMetadataCDBSql.tmpl
+	oracleViewMetadataCDBSQL string
 )
 
 // sgaComponentNames maps V$SGAINFO.NAME values to the snake_case enum keys
@@ -438,7 +446,10 @@ type oracleScraper struct {
 	useCDBProceduresView bool
 	// useCDBDictionaryViews additionally enables the CDB_OBJECTS-qualified join needed by query_sample. It
 	// requires CDB_PROCEDURES and CDB_OBJECTS, a strict superset of useCDBProceduresView's grant.
-	useCDBDictionaryViews    bool
+	useCDBDictionaryViews bool
+	// useCDBTableMetadataViews enables CDB_TABLES/CDB_TAB_COLUMNS/etc. for table_metadata and
+	// view_metadata, granted separately from the procedure/query-sample grants above.
+	useCDBTableMetadataViews bool
 	oracleQueryMetricsClient dbClient
 	oraclePlanDataClient     dbClient
 	samplesQueryClient       dbClient
@@ -483,6 +494,17 @@ type oracleScraper struct {
 	procedureMetricCache          *lru.Cache[string, map[string]int64]
 	procedureMetricsCfg           ProcedureMetrics
 	lastProcedureMetricsTimestamp time.Time
+
+	tableMetadataCfg TableMetadataCollection
+	viewMetadataCfg  ViewMetadataCollection
+	tableGate        *metadataGate
+	viewGate         *metadataGate
+	// now is the clock for metadata event timestamps, interval gating and grant-probe caching.
+	now func() time.Time
+	// grantProbes caches the views found unreadable, per event and view family.
+	grantProbes map[string]grantProbe
+	// warnedRootOnly is set once the CDB-root-lists-only-CDB$ROOT warning has been logged.
+	warnedRootOnly bool
 	// instanceInfo holds Oracle deployment metadata detected once at start().
 	// All fields are best-effort: detection failures are logged and leave the
 	// field at its zero value; they never prevent the receiver from starting.
@@ -512,6 +534,7 @@ func newLogsScraper(logsBuilder *metadata.LogsBuilder, logsBuilderConfig metadat
 	logger *zap.Logger, providerFunc dbProviderFunc, clientProviderFunc clientProviderFunc, instanceName string, metricCache *lru.Cache[string, map[string]int64],
 	topQueryCollectCfg TopQueryCollection, querySampleCfg QuerySample, sessionWaitEventCfg SessionWaitEvent, hostName string, dbCleanup func(),
 	procedureMetricCache *lru.Cache[string, map[string]int64], procedureMetricsCfg ProcedureMetrics,
+	tableMetadataCfg TableMetadataCollection, viewMetadataCfg ViewMetadataCollection,
 ) (scraper.Logs, error) {
 	serverAddress, serverPort, serviceInstanceID := resolveInstanceIdentity(hostName, instanceName, logger)
 	s := &oracleScraper{
@@ -534,7 +557,11 @@ func newLogsScraper(logsBuilder *metadata.LogsBuilder, logsBuilderConfig metadat
 		serverPort:           serverPort,
 		procedureMetricCache: procedureMetricCache,
 		procedureMetricsCfg:  procedureMetricsCfg,
+		tableMetadataCfg:     tableMetadataCfg,
+		viewMetadataCfg:      viewMetadataCfg,
+		now:                  time.Now,
 	}
+	s.initMetadataGates()
 	return scraper.NewLogs(s.scrapeLogs, scraper.WithShutdown(s.shutdown), scraper.WithStart(s.start))
 }
 
@@ -682,6 +709,20 @@ func (s *oracleScraper) buildQuerySampleSQL() string {
 	return samplesQuery
 }
 
+func (s *oracleScraper) buildTableMetadataSQL() string {
+	if s.useCDBTableMetadataViews {
+		return oracleTableMetadataCDBSQL
+	}
+	return oracleTableMetadataSQL
+}
+
+func (s *oracleScraper) buildViewMetadataSQL() string {
+	if s.useCDBTableMetadataViews {
+		return oracleViewMetadataCDBSQL
+	}
+	return oracleViewMetadataSQL
+}
+
 func (s *oracleScraper) start(ctx context.Context, _ component.Host) error {
 	s.startTime = pcommon.NewTimestampFromTime(time.Now())
 	var err error
@@ -739,6 +780,8 @@ func (s *oracleScraper) start(ctx context.Context, _ component.Host) error {
 		s.logger.Warn("db.server.procedure_definition is enabled but db.server.top_procedure is not — no definition events will be emitted")
 	}
 
+	// table_metadata and view_metadata read their own set of CDB_* views.
+	s.configureMetadataViews(ctx)
 	s.tablespaceUsageClient = s.clientProviderFunc(s.db, s.buildTablespaceSQL(), s.logger)
 	s.systemResourceLimitsClient = s.clientProviderFunc(s.db, systemResourceLimitsSQL, s.logger)
 	if s.instanceInfo.connectedToPDB {
@@ -2133,6 +2176,19 @@ func (s *oracleScraper) scrapeLogs(ctx context.Context) (plog.Logs, error) {
 		}
 	}
 
+	// Metadata errors are partial: the records of the containers that succeeded are kept.
+	if s.logsBuilderConfig.Events.DbServerTableMetadata.Enabled {
+		if tableMetadataErr := s.collectTableMetadata(ctx, logs, s.now()); tableMetadataErr != nil {
+			scrapeErrors = append(scrapeErrors, tableMetadataErr)
+		}
+	}
+
+	if s.logsBuilderConfig.Events.DbServerViewMetadata.Enabled {
+		if viewMetadataErr := s.collectViewMetadata(ctx, logs, s.now()); viewMetadataErr != nil {
+			scrapeErrors = append(scrapeErrors, viewMetadataErr)
+		}
+	}
+
 	if s.logsBuilderConfig.Events.DbServerQueryPlan.Enabled {
 		removeQueryPlanFromTopQuery(logs)
 	}
@@ -2542,6 +2598,135 @@ func (s *oracleScraper) collectProcedureMetrics(ctx context.Context, logs plog.L
 	s.lb.Emit(metadata.WithLogsResource(rb.Emit())).ResourceLogs().MoveAndAppendTo(logs.ResourceLogs())
 
 	return errors.Join(errs...)
+}
+
+// oracleMetadataColumn is one element of the columns JSON array. There is no default field:
+// DBA_TAB_COLUMNS.DATA_DEFAULT is a LONG, which JSON_OBJECT cannot serialize.
+type oracleMetadataColumn struct {
+	Name       string `json:"name"`
+	DataType   string `json:"data_type"`
+	DataLength int64  `json:"data_length"`
+	Nullable   string `json:"nullable"`
+}
+
+// parseOracleMetadataColumns decodes a JSON_ARRAYAGG columns value. The query's own
+// COALESCE(..., TO_CLOB('[]')) guards against SQL NULL (a table with zero columns, not expected
+// in practice).
+func parseOracleMetadataColumns(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var columns []oracleMetadataColumn
+	if err := json.Unmarshal([]byte(raw), &columns); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(columns))
+	for i := range columns {
+		col := &columns[i]
+		entry := map[string]any{
+			"name":        col.Name,
+			"data_type":   col.DataType,
+			"data_length": col.DataLength,
+			"nullable":    col.Nullable == "Y",
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+// oracleMetadataIndex mirrors one element of the JSON_ARRAYAGG indexes array.
+type oracleMetadataIndex struct {
+	Name        string `json:"name"`
+	IndexType   string `json:"index_type"`
+	Uniqueness  string `json:"uniqueness"`
+	ColumnNames string `json:"column_names"`
+}
+
+func parseOracleMetadataIndexes(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var indexes []oracleMetadataIndex
+	if err := json.Unmarshal([]byte(raw), &indexes); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(indexes))
+	for i := range indexes {
+		idx := &indexes[i]
+		result = append(result, map[string]any{
+			"name":         idx.Name,
+			"index_type":   idx.IndexType,
+			"uniqueness":   idx.Uniqueness,
+			"column_names": idx.ColumnNames,
+		})
+	}
+	return result, nil
+}
+
+// oracleMetadataForeignKey mirrors one element of the JSON_ARRAYAGG foreign_keys array.
+type oracleMetadataForeignKey struct {
+	Name                  string `json:"name"`
+	ColumnNames           string `json:"column_names"`
+	ReferencedSchema      string `json:"referenced_schema"`
+	ReferencedTableName   string `json:"referenced_table_name"`
+	ReferencedColumnNames string `json:"referenced_column_names"`
+	DeleteRule            string `json:"delete_rule"`
+}
+
+func parseOracleMetadataForeignKeys(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var foreignKeys []oracleMetadataForeignKey
+	if err := json.Unmarshal([]byte(raw), &foreignKeys); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(foreignKeys))
+	for i := range foreignKeys {
+		fk := &foreignKeys[i]
+		result = append(result, map[string]any{
+			"name":                    fk.Name,
+			"column_names":            fk.ColumnNames,
+			"referenced_schema":       fk.ReferencedSchema,
+			"referenced_table_name":   fk.ReferencedTableName,
+			"referenced_column_names": fk.ReferencedColumnNames,
+			"delete_rule":             fk.DeleteRule,
+		})
+	}
+	return result, nil
+}
+
+// oracleMetadataPartition mirrors one element of the JSON_ARRAYAGG partitions array.
+// table_metadata reports a partitioned table's partitioning scheme as a single summary
+// entry (type, subpartitioning type, partition count, key columns), not one entry per
+// partition -- Oracle's DBA_TAB_PARTITIONS has per-partition detail, but that level of
+// granularity isn't surfaced here.
+type oracleMetadataPartition struct {
+	PartitioningType    string `json:"partitioning_type"`
+	SubpartitioningType string `json:"subpartitioning_type"`
+	PartitionCount      int64  `json:"partition_count"`
+	PartitionKeyColumns string `json:"partition_key_columns"`
+}
+
+func parseOracleMetadataPartitions(raw string) ([]any, error) {
+	if raw == "" || raw == "[]" {
+		return []any{}, nil
+	}
+	var partitions []oracleMetadataPartition
+	if err := json.Unmarshal([]byte(raw), &partitions); err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(partitions))
+	for i := range partitions {
+		p := &partitions[i]
+		result = append(result, map[string]any{
+			"partitioning_type":     p.PartitioningType,
+			"subpartitioning_type":  p.SubpartitioningType,
+			"partition_count":       p.PartitionCount,
+			"partition_key_columns": p.PartitionKeyColumns,
+		})
+	}
+	return result, nil
 }
 
 func (s *oracleScraper) collectQuerySamples(ctx context.Context, logs plog.Logs) error {
@@ -2970,4 +3155,11 @@ func calculateLookbackSeconds(lastTimestamp time.Time, collectionInterval time.D
 		return int(collectionInterval.Seconds())
 	}
 	return int(math.Ceil(time.Now().Add(vsqlRefreshLag).Sub(lastTimestamp).Seconds()))
+}
+
+// initMetadataGates builds the interval gates on the scraper's clock.
+func (s *oracleScraper) initMetadataGates() {
+	clock := func() time.Time { return s.now() }
+	s.tableGate = newMetadataGate(s.tableMetadataCfg.CollectionInterval, clock)
+	s.viewGate = newMetadataGate(s.viewMetadataCfg.CollectionInterval, clock)
 }

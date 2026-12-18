@@ -365,6 +365,28 @@ attributes:
   oracledb.status:
     description: Execution state or result of a database query or session.
     type: string
+  # Table and view metadata
+  oracledb.table.columns:
+    description: The columns of the table or view.
+    type: slice
+  oracledb.table.foreign_keys:
+    description: The foreign keys defined on the table.
+    type: slice
+  oracledb.table.indexes:
+    description: The indexes defined on the table.
+    type: slice
+  oracledb.table.is_materialized_view:
+    description: Whether this table's backing segment is a materialized view rather than an ordinary base table.
+    type: bool
+  oracledb.table.name:
+    description: The name of the table or view.
+    type: string
+  oracledb.table.partitions:
+    description: The partitioning scheme of the table, as a single summary entry. Empty for an unpartitioned table.
+    type: slice
+  oracledb.table.schema.name:
+    description: The schema (owner) of the table or view.
+    type: string
   oracledb.tablespace.state:
     description: Tablespace state as reported by Oracle (e.g. online, offline, read only)
     type: string
@@ -377,6 +399,9 @@ attributes:
   oracledb.user_io_wait_time:
     description: The total time (in seconds) a query spent waiting for user I/O operations—such as reading or writing data to disk or network file systems (reporting delta).
     type: double
+  oracledb.view.definition:
+    description: The view's defining SELECT statement.
+    type: string
   oracledb.wait.count:
     description: Number of times the session has waited on the wait event.
     type: int
@@ -493,6 +518,21 @@ events:
       - oracledb.wait.timeouts
       - oracledb.wait.duration
       - db.namespace
+
+  db.server.table_metadata:
+    enabled: false
+    description: Structural inventory of a table, including its columns, indexes, foreign keys, partitioning scheme, and materialized-view classification. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - oracledb.table.columns
+      - oracledb.table.foreign_keys
+      - oracledb.table.indexes
+      - oracledb.table.is_materialized_view
+      - oracledb.table.name
+      - oracledb.table.partitions
+      - oracledb.table.schema.name
+
   db.server.top_procedure:
     enabled: false
     description: Aggregated performance metrics for the top stored procedures by elapsed time, derived from V$SQL grouped by PROGRAM_ID and joined to DBA_PROCEDURES, with delta computation on cumulative counters. Correlates with db.server.top_query and db.server.query_sample via oracledb.procedure_id.
@@ -554,6 +594,17 @@ events:
       - oracledb.plan_hash_value
       - oracledb.plan.first_load
       - oracledb.plan.last_load
+
+  db.server.view_metadata:
+    enabled: false
+    description: Structural inventory of a view, including its columns and SQL definition. Collected on its own, slower interval since structure changes rarely.
+    attributes:
+      - db.namespace
+      - db.system.name
+      - oracledb.table.columns
+      - oracledb.table.name
+      - oracledb.table.schema.name
+      - oracledb.view.definition
 metrics:
   oracledb.asm.disk.errors:
     attributes: [oracledb.asm.disk_group.name, oracledb.asm.disk.name, disk.io.direction]

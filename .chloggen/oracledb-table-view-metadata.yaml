@@ -1,0 +1,7 @@
+change_type: enhancement
+component: receiver/oracledb
+note: Add the `db.server.table_metadata` and `db.server.view_metadata` events.
+# TODO: 0 is a placeholder; the real issue number is still needed.
+issues: [0]
+subtext:
+change_logs: []

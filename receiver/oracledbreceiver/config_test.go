@@ -495,6 +495,12 @@ func TestCreateDefaultConfig(t *testing.T) {
 	assert.Equal(t, uint(1000), cfg.ProcedureMetrics.MaxProcedureSampleCount)
 	assert.Equal(t, uint(250), cfg.ProcedureMetrics.TopProcedureCount)
 	assert.Equal(t, time.Minute, cfg.ProcedureMetrics.CollectionInterval)
+	assert.Equal(t, 10*time.Minute, cfg.TableMetadataCollection.CollectionInterval)
+	assert.Equal(t, uint(300), cfg.TableMetadataCollection.MaxTables)
+	assert.Equal(t, time.Minute, cfg.TableMetadataCollection.QueryTimeout)
+	assert.Equal(t, 10*time.Minute, cfg.ViewMetadataCollection.CollectionInterval)
+	assert.Equal(t, uint(1000), cfg.ViewMetadataCollection.MaxViews)
+	assert.Equal(t, time.Minute, cfg.ViewMetadataCollection.QueryTimeout)
 }
 
 func TestParseConfig(t *testing.T) {
@@ -517,4 +523,58 @@ func TestParseConfig(t *testing.T) {
 	assert.Equal(t, uint(555), cfg.ProcedureMetrics.MaxProcedureSampleCount)
 	assert.Equal(t, uint(111), cfg.ProcedureMetrics.TopProcedureCount)
 	assert.True(t, cfg.LogsBuilderConfig.Events.DbServerTopProcedure.Enabled)
+	assert.Equal(t, 15*time.Minute, cfg.TableMetadataCollection.CollectionInterval)
+	assert.Equal(t, uint(7), cfg.TableMetadataCollection.MaxTables)
+	assert.Equal(t, 9*time.Second, cfg.TableMetadataCollection.QueryTimeout)
+	assert.Equal(t, 20*time.Minute, cfg.ViewMetadataCollection.CollectionInterval)
+	assert.Equal(t, uint(8), cfg.ViewMetadataCollection.MaxViews)
+	assert.Equal(t, 11*time.Second, cfg.ViewMetadataCollection.QueryTimeout)
+}
+
+func metadataConfig(mutate func(*Config)) *Config {
+	cfg := createDefaultConfig().(*Config)
+	cfg.DataSource = "oracle://otel:password@localhost:1521/XE"
+	cfg.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = true
+	cfg.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = true
+	mutate(cfg)
+	return cfg
+}
+
+func TestValidateMetadataBounds(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   error
+	}{
+		{name: "defaults are valid", mutate: func(*Config) {}},
+		{name: "zero interval means every scrape", mutate: func(c *Config) {
+			c.TableMetadataCollection.CollectionInterval = 0
+			c.ViewMetadataCollection.CollectionInterval = 0
+		}},
+		{name: "table max_tables zero", mutate: func(c *Config) { c.TableMetadataCollection.MaxTables = 0 }, want: errTableMetadataMaxTables},
+		{name: "table query_timeout zero", mutate: func(c *Config) { c.TableMetadataCollection.QueryTimeout = 0 }, want: errTableMetadataQueryTimeout},
+		{name: "table query_timeout negative", mutate: func(c *Config) { c.TableMetadataCollection.QueryTimeout = -time.Second }, want: errTableMetadataQueryTimeout},
+		{name: "table interval negative", mutate: func(c *Config) { c.TableMetadataCollection.CollectionInterval = -time.Second }, want: errTableMetadataInterval},
+		{name: "view max_views zero", mutate: func(c *Config) { c.ViewMetadataCollection.MaxViews = 0 }, want: errViewMetadataMaxViews},
+		{name: "view query_timeout zero", mutate: func(c *Config) { c.ViewMetadataCollection.QueryTimeout = 0 }, want: errViewMetadataQueryTimeout},
+		{name: "view interval negative", mutate: func(c *Config) { c.ViewMetadataCollection.CollectionInterval = -time.Second }, want: errViewMetadataInterval},
+		{name: "disabled events are not held to unused bounds", mutate: func(c *Config) {
+			c.LogsBuilderConfig.Events.DbServerTableMetadata.Enabled = false
+			c.LogsBuilderConfig.Events.DbServerViewMetadata.Enabled = false
+			c.TableMetadataCollection.MaxTables = 0
+			c.TableMetadataCollection.QueryTimeout = 0
+			c.ViewMetadataCollection.MaxViews = 0
+			c.ViewMetadataCollection.QueryTimeout = 0
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := metadataConfig(tc.mutate).Validate()
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }
