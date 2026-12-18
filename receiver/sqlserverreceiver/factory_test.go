@@ -138,6 +138,16 @@ func TestFactory(t *testing.T) {
 						TopProcedureCount:       250,
 						CollectionInterval:      time.Minute,
 					},
+					TableMetadataCollection: TableMetadataCollection{
+						CollectionInterval: 10 * time.Minute,
+						MaxTables:          300,
+						QueryTimeout:       60 * time.Second,
+					},
+					ViewMetadataCollection: ViewMetadataCollection{
+						CollectionInterval: 10 * time.Minute,
+						MaxViews:           1000,
+						QueryTimeout:       60 * time.Second,
+					},
 					MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 					LogsBuilderConfig:    metadata.DefaultLogsBuilderConfig(),
 				}

@@ -1,0 +1,52 @@
+SET DEADLOCK_PRIORITY -10;
+IF SERVERPROPERTY('EngineEdition') NOT IN (2,3,4,5,8) BEGIN
+	DECLARE @ErrorMessage AS nvarchar(500) = 'Connection string Server:'+ @@ServerName + ',Database:' + DB_NAME() +' is not a SQL Server Standard, Enterprise, Express, Azure SQL Database or Azure SQL Managed Instance. This query is only supported on these editions.';
+	RAISERROR (@ErrorMessage,11,1)
+	RETURN
+END;
+
+-- This query runs once per target database (the caller issues "USE [db];" ahead of
+-- it, or on Azure SQL Database the connection is already scoped to one database), so
+-- every catalog view below is implicitly scoped to "the current database" — there is
+-- no cross-database join, dynamic SQL, or per-database cursor here.
+WITH schemas AS (
+	SELECT s.name AS schema_name, s.schema_id
+	FROM sys.schemas AS s
+	WHERE s.name NOT IN ('sys', 'information_schema')
+),
+views AS (
+	SELECT
+		v.object_id AS view_id, v.name AS view_name, v.schema_id,
+		CONVERT(NVARCHAR(34), TODATETIMEOFFSET(v.create_date, DATEPART(TZOFFSET, SYSDATETIMEOFFSET())), 126) AS create_date,
+		CONVERT(NVARCHAR(34), TODATETIMEOFFSET(v.modify_date, DATEPART(TZOFFSET, SYSDATETIMEOFFSET())), 126) AS modify_date
+	FROM sys.views v
+	WHERE v.is_ms_shipped = 0
+),
+schema_views AS (
+	SELECT TOP (@maxViews + 1) v.view_id, v.view_name, v.create_date, v.modify_date,
+		   s.schema_name
+	FROM views v
+	JOIN schemas s ON v.schema_id = s.schema_id
+	ORDER BY s.schema_name, v.view_name
+)
+SELECT
+	REPLACE(@@SERVERNAME,'\',':') AS sql_instance,
+	HOST_NAME() AS computer_name,
+	DB_NAME() AS database_name,
+	sv.schema_name, sv.view_id, sv.view_name, sv.create_date, sv.modify_date,
+	(SELECT m.definition FROM sys.sql_modules m WHERE m.object_id = sv.view_id) AS definition,
+	(
+		SELECT c.name, t.name AS data_type,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('binary', 'char', 'nchar', 'nvarchar', 'varbinary', 'varchar') THEN c.max_length END AS max_length,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('decimal', 'numeric') THEN c.precision END AS precision,
+			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('datetime2', 'datetimeoffset', 'decimal', 'numeric', 'time') THEN c.scale END AS scale,
+			   c.is_nullable AS nullable,
+			   CONVERT(varchar(10), c.column_id) AS ordinal_position
+		FROM sys.columns c
+		JOIN sys.types t ON c.user_type_id = t.user_type_id
+		WHERE c.object_id = sv.view_id
+		ORDER BY c.column_id
+		FOR JSON PATH
+	) AS columns_json
+FROM schema_views sv
+ORDER BY sv.schema_name, sv.view_name;

@@ -1,0 +1,8 @@
+sqlserver/custom:
+  table_metadata_collection:
+    query_timeout: 30s
+  view_metadata_collection:
+    query_timeout: 45s
+sqlserver/bad:
+  table_metadata_collection:
+    query_timeout: nope
