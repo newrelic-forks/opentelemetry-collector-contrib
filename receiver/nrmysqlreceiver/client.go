@@ -231,7 +231,7 @@ type client interface {
 	// supportsDataLockWaits controls whether mysql.blocking.blocker.details/
 	// blocker.count are populated from performance_schema.data_lock_waits
 	// (MySQL 8.0.11+ only).
-	getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error)
+	getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, int, error)
 	explainQuery(digestText, sampleStatement, schema, digest string, logger *zap.Logger) string
 	Close() error
 }
@@ -1386,7 +1386,7 @@ func (c *mySQLClient) getProcedureDefinitions(routines []topProcedure) ([]proced
 //go:embed templates/querySample.tmpl
 var querySampleTemplate string
 
-func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error) {
+func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, int, error) {
 	tmpl := template.Must(template.New("querySample").Option("missingkey=error").Parse(querySampleTemplate))
 	buf := bytes.Buffer{}
 
@@ -1395,19 +1395,19 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 		"supportsProcesslist":   supportsProcesslist,
 		"supportsDataLockWaits": supportsDataLockWaits,
 	}); err != nil {
-		return nil, fmt.Errorf("failed to execute template: %w", err)
+		return nil, 0, fmt.Errorf("failed to execute template: %w", err)
 	}
 
 	rows, err := c.client.Query(buf.String())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	var samples []querySample
@@ -1466,7 +1466,7 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 			case "client_program_name":
 				dest = append(dest, &s.clientProgramName)
 			default:
-				return nil, fmt.Errorf("unknown column name %q for query samples", col)
+				return nil, 0, fmt.Errorf("unknown column name %q for query samples", col)
 			}
 		}
 		if err := rows.Scan(dest...); err != nil {
@@ -1484,10 +1484,10 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 	}
 
 	if err := rows.Err(); err != nil {
-		return samples, errors.Join(append(scanErrs, err)...)
+		return samples, len(scanErrs), errors.Join(append(scanErrs, err)...)
 	}
 
-	return samples, errors.Join(scanErrs...)
+	return samples, len(scanErrs), errors.Join(scanErrs...)
 }
 
 // splitClientHostPort splits a "host:port" (or "[::1]:port") address, as

@@ -1136,7 +1136,7 @@ func TestGetQuerySamplesTimerStartOverflow(t *testing.T) {
 	defer db.Close()
 
 	c := &mySQLClient{client: db}
-	samples, err := c.getQuerySamples(10, false, false)
+	samples, _, err := c.getQuerySamples(10, false, false)
 	require.NoError(t, err, "overflow TIMER_START must not cause a scan error after FLOOR fix")
 	require.Len(t, samples, 1)
 	assert.Equal(t, postFloorNs, samples[0].statementTimerStart)
@@ -1170,11 +1170,12 @@ func TestGetQuerySamplesBadRowIsolation(t *testing.T) {
 	defer db.Close()
 
 	c := &mySQLClient{client: db}
-	samples, err := c.getQuerySamples(10, false, false)
+	samples, skipped, err := c.getQuerySamples(10, false, false)
 	// The bad row is surfaced as a joined error so a schema/driver mismatch
 	// that silently hits every row can't vanish into "no samples", but the
 	// good row must still come back.
 	require.Error(t, err, "bad row must surface a scan error")
+	assert.Equal(t, 1, skipped, "one bad row should be counted as skipped")
 	require.Len(t, samples, 1, "good row must still be returned when first row is bad")
 	assert.Equal(t, int64(7), samples[0].sessionID)
 	assert.Equal(t, int64(555), samples[0].statementTimerStart)
