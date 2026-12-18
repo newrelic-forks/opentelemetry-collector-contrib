@@ -51,7 +51,7 @@ FROM qstats AS qs
 			ON qs.query_plan_handle = stats.plan_handle
 			AND qs.query_hash = stats.query_hash
 			AND qs.query_plan_hash = stats.query_plan_hash
-		CROSS APPLY sys.dm_exec_query_plan(qs.query_plan_handle) AS qp
+		CROSS APPLY sys.dm_exec_text_query_plan(qs.query_plan_handle, 0, -1) AS qp
 		CROSS APPLY sys.dm_exec_sql_text(qs.query_plan_handle) AS st
 		LEFT JOIN proc_stats AS pst
 			ON qs.object_id = pst.object_id
