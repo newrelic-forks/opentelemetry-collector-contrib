@@ -1470,8 +1470,8 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 			}
 		}
 		if err := rows.Scan(dest...); err != nil {
-			// Skip the bad row rather than aborting the whole batch
-			//, but record the error so a schema/driver mismatch
+			// Skip the bad row rather than aborting the whole batch,
+			// but record the error so a schema/driver mismatch
 			// that fails every row does not leave the caller with "no
 			// samples" and nothing in the logs.
 			scanErrs = append(scanErrs, fmt.Errorf("scan query sample row: %w", err))
