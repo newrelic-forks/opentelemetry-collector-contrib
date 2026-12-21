@@ -176,7 +176,9 @@ func TestQuerySampleQueryDetectsSchemaLockBlocking(t *testing.T) {
 	// A bare `WHERE o.TEXT NOT LIKE ...` treats NULL as UNKNOWN and drops the row —
 	// silently re-introducing the same class of bug for encrypted procs and other
 	// cases where dm_exec_sql_text returns a row with NULL text.
-	require.Contains(t, query, "o.TEXT IS NULL OR o.TEXT NOT LIKE",
+	require.True(t,
+		strings.Contains(query, "o.TEXT IS NULL OR o.TEXT NOT LIKE") ||
+			strings.Contains(query, "o.TEXT IS NULL OR LEFT(o.TEXT"),
 		"query sample WHERE clause must be NULL-safe for o.TEXT so that rows with NULL "+
 			"plan text (e.g. encrypted stored procedures) are not silently dropped.")
 
