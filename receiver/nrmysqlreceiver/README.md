@@ -486,7 +486,7 @@ flat attribute list:
   a row *count*, not a page/buffer-fetch count — it is **not** logical reads, and shouldn't be
   labeled as such in any dashboard that shows it alongside other engines' logical-reads column.
 - `mysql.events_statements_current.timer_start` (on `db.server.query_sample`) — the statement's
-  `TIMER_START` in picoseconds since server boot. This is **not** a wall-clock timestamp — there's
+  `TIMER_START` in nanoseconds since server boot (`FLOOR(TIMER_START / 1000)`). This is **not** a wall-clock timestamp — there's
   no receiver-side correlation with server start time to convert it into one. Don't display this
   value directly to a user; if you need an approximate "when did this start" signal, use the log
   record's own `timestamp` instead (when the collector's scrape first observed the execution).

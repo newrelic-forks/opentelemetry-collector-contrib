@@ -1158,6 +1158,200 @@ func TestGetTopQueriesPreservesRowsOnCursorError(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// TestGetQuerySamplesTimerStartFloorDivision verifies that querySample.tmpl uses
+// FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) to convert the raw BIGINT UNSIGNED
+// picosecond timer to nanoseconds before scanning into int64.
+func TestGetQuerySamplesTimerStartFloorDivision(t *testing.T) {
+	assert.Contains(t, querySampleTemplate, "FLOOR(COALESCE(statement.TIMER_START, 0) / 1000)",
+		"querySample.tmpl must use FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) to prevent uint64 overflow")
+}
+
+var (
+	registerQuerySampleOverflowDriverOnce sync.Once
+	sharedQuerySampleOverflowDriver       *querySampleOverflowDriver
+	registerQuerySampleBadRowDriverOnce   sync.Once
+	sharedQuerySampleBadRowDriver         *querySampleBadRowDriver
+)
+
+// TestGetQuerySamplesTimerStartOverflow verifies that a
+// TIMER_START value exceeding math.MaxInt64 (valid BIGINT UNSIGNED in MySQL) no
+// longer causes a scan error. FLOOR(COALESCE(statement.TIMER_START, 0) / 1000) in
+// SQL returns a signed BIGINT that always fits in int64.
+func TestGetQuerySamplesTimerStartOverflow(t *testing.T) {
+	const driverName = "nrmysql-querysample-overflow-test"
+	registerQuerySampleOverflowDriverOnce.Do(func() {
+		sharedQuerySampleOverflowDriver = &querySampleOverflowDriver{}
+		sql.Register(driverName, sharedQuerySampleOverflowDriver)
+	})
+
+	// 12848607048633536000 is the customer's real overflow value:
+	// it exceeds math.MaxInt64 (9223372036854775807). FLOOR(.../ 1000) = 12848607048633536,
+	// which fits in int64. We inject the post-FLOOR nanosecond value to simulate
+	// the fixed SQL query.
+	const overflowPs = uint64(12848607048633536000)
+	postFloorNs := int64(overflowPs / 1000)
+
+	sharedQuerySampleOverflowDriver.rows = [][]driver.Value{
+		{
+			int64(1), int64(42), "user", "host", int64(0), "db", "Query", "executing",
+			"SELECT 1", "SELECT 1", "abc", int64(99), "running", "CPU", "CPU",
+			float64(0), float64(0.001), "", "", postFloorNs, "",
+		},
+	}
+	db, err := sql.Open(driverName, "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	c := &mySQLClient{client: db}
+	samples, _, err := c.getQuerySamples(10, false, false)
+	require.NoError(t, err, "overflow TIMER_START must not cause a scan error after FLOOR fix")
+	require.Len(t, samples, 1)
+	assert.Equal(t, postFloorNs, samples[0].statementTimerStart)
+}
+
+// TestGetQuerySamplesBadRowIsolation verifies that a scan error on one row does not
+// discard the whole query-sample batch.
+func TestGetQuerySamplesBadRowIsolation(t *testing.T) {
+	const driverName = "nrmysql-querysample-badrow-test"
+	registerQuerySampleBadRowDriverOnce.Do(func() {
+		sharedQuerySampleBadRowDriver = &querySampleBadRowDriver{}
+		sql.Register(driverName, sharedQuerySampleBadRowDriver)
+	})
+
+	sharedQuerySampleBadRowDriver.rows = [][]driver.Value{
+		// Row 1: session_id is "not_a_number" — will fail to scan into int64.
+		{
+			[]byte("not_a_number"), int64(1), "user", "host", int64(0), "db", "Query", "executing",
+			"SELECT 1", "SELECT 1", "abc", int64(1), "running", "CPU", "CPU",
+			float64(0), float64(0), "", "", int64(0), "",
+		},
+		// Row 2: fully valid — must still be returned.
+		{
+			int64(7), int64(99), "user2", "host2", int64(0), "db2", "Query", "executing",
+			"SELECT 2", "SELECT 2", "def", int64(2), "running", "CPU", "CPU",
+			float64(0), float64(0), "", "", int64(555), "",
+		},
+	}
+	db, err := sql.Open(driverName, "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	c := &mySQLClient{client: db}
+	samples, skipped, err := c.getQuerySamples(10, false, false)
+	// The bad row is surfaced as a joined error so a schema/driver mismatch
+	// that silently hits every row can't vanish into "no samples", but the
+	// good row must still come back.
+	require.Error(t, err, "bad row must surface a scan error")
+	assert.Equal(t, 1, skipped, "one bad row should be counted as skipped")
+	require.Len(t, samples, 1, "good row must still be returned when first row is bad")
+	assert.Equal(t, int64(7), samples[0].sessionID)
+	assert.Equal(t, int64(555), samples[0].statementTimerStart)
+}
+
+// querySampleOverflowDriver injects rows whose statement_timer_start carries a
+// post-FLOOR nanosecond value, to verify the fixed SQL query scans cleanly.
+type querySampleOverflowDriver struct{ rows [][]driver.Value }
+
+func (d *querySampleOverflowDriver) Open(_ string) (driver.Conn, error) {
+	return &querySampleOverflowConn{rows: d.rows}, nil
+}
+
+type querySampleOverflowConn struct{ rows [][]driver.Value }
+
+func (c *querySampleOverflowConn) Prepare(_ string) (driver.Stmt, error) {
+	return &querySampleOverflowStmt{rows: c.rows}, nil
+}
+func (*querySampleOverflowConn) Close() error              { return nil }
+func (*querySampleOverflowConn) Begin() (driver.Tx, error) { return nil, io.ErrUnexpectedEOF }
+
+type querySampleOverflowStmt struct{ rows [][]driver.Value }
+
+func (*querySampleOverflowStmt) Close() error  { return nil }
+func (*querySampleOverflowStmt) NumInput() int { return -1 }
+func (*querySampleOverflowStmt) Exec(_ []driver.Value) (driver.Result, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (s *querySampleOverflowStmt) Query(_ []driver.Value) (driver.Rows, error) {
+	return &querySampleOverflowRows{data: s.rows}, nil
+}
+
+type querySampleOverflowRows struct {
+	data [][]driver.Value
+	pos  int
+}
+
+func (*querySampleOverflowRows) Columns() []string {
+	return []string{
+		"session_id", "internal_thread_id", "session_user", "client_address", "client_port",
+		"current_database", "session_command", "session_state", "digest_text", "sql_text",
+		"fingerprint", "activity_event_id", "session_status", "wait_event_type", "wait_event",
+		"wait_time_seconds", "statement_timer_wait_seconds", "traceparent", "blocker_details",
+		"statement_timer_start", "client_program_name",
+	}
+}
+func (*querySampleOverflowRows) Close() error { return nil }
+func (r *querySampleOverflowRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.pos])
+	r.pos++
+	return nil
+}
+
+// querySampleBadRowDriver injects one unscannable row followed by one valid row,
+// to verify that a scan error does not abort the whole batch.
+type querySampleBadRowDriver struct{ rows [][]driver.Value }
+
+func (d *querySampleBadRowDriver) Open(_ string) (driver.Conn, error) {
+	return &querySampleBadRowConn{rows: d.rows}, nil
+}
+
+type querySampleBadRowConn struct{ rows [][]driver.Value }
+
+func (c *querySampleBadRowConn) Prepare(_ string) (driver.Stmt, error) {
+	return &querySampleBadRowStmt{rows: c.rows}, nil
+}
+func (*querySampleBadRowConn) Close() error              { return nil }
+func (*querySampleBadRowConn) Begin() (driver.Tx, error) { return nil, io.ErrUnexpectedEOF }
+
+type querySampleBadRowStmt struct{ rows [][]driver.Value }
+
+func (*querySampleBadRowStmt) Close() error  { return nil }
+func (*querySampleBadRowStmt) NumInput() int { return -1 }
+func (*querySampleBadRowStmt) Exec(_ []driver.Value) (driver.Result, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (s *querySampleBadRowStmt) Query(_ []driver.Value) (driver.Rows, error) {
+	return &querySampleBadRowRows{data: s.rows}, nil
+}
+
+type querySampleBadRowRows struct {
+	data [][]driver.Value
+	pos  int
+}
+
+func (*querySampleBadRowRows) Columns() []string {
+	return []string{
+		"session_id", "internal_thread_id", "session_user", "client_address", "client_port",
+		"current_database", "session_command", "session_state", "digest_text", "sql_text",
+		"fingerprint", "activity_event_id", "session_status", "wait_event_type", "wait_event",
+		"wait_time_seconds", "statement_timer_wait_seconds", "traceparent", "blocker_details",
+		"statement_timer_start", "client_program_name",
+	}
+}
+func (*querySampleBadRowRows) Close() error { return nil }
+func (r *querySampleBadRowRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.pos])
+	r.pos++
+	return nil
+}
+
 // TestIndexIoWaitsQueryColumnOrder guards against the mismatch fixed for index io_waits metrics:
 // getIndexIoWaitsStats scans columns positionally into countDelete, countFetch, countInsert,
 // countUpdate (and the matching time fields), so indexIoWaitsQuery must list the COUNT_ and

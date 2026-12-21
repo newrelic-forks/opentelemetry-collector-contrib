@@ -231,7 +231,7 @@ type client interface {
 	// supportsDataLockWaits controls whether mysql.blocking.blocker.details/
 	// blocker.count are populated from performance_schema.data_lock_waits
 	// (MySQL 8.0.11+ only).
-	getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error)
+	getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, int, error)
 	explainQuery(digestText, sampleStatement, schema, digest string, logger *zap.Logger) string
 	Close() error
 }
@@ -263,10 +263,10 @@ type explainProcCache struct {
 type ioWaitsStats struct {
 	schema      string
 	name        string
-	countDelete int64
-	countFetch  int64
-	countInsert int64
-	countUpdate int64
+	countDelete uint64
+	countFetch  uint64
+	countInsert uint64
+	countUpdate uint64
 	timeDelete  int64
 	timeFetch   int64
 	timeInsert  int64
@@ -285,10 +285,10 @@ type indexIoWaitsStats struct {
 type tableStats struct {
 	schema           string
 	name             string
-	rows             int64
-	averageRowLength int64
-	dataLength       int64
-	indexLength      int64
+	rows             uint64
+	averageRowLength uint64
+	dataLength       uint64
+	indexLength      uint64
 }
 
 type autoIncrementStats struct {
@@ -317,31 +317,31 @@ type statementEventStats struct {
 	digest                    string
 	digestText                string
 	sumTimerWait              int64
-	countErrors               int64
-	countWarnings             int64
-	countRowsAffected         int64
-	countRowsSent             int64
-	countRowsExamined         int64
-	countCreatedTmpDiskTables int64
-	countCreatedTmpTables     int64
-	countSortMergePasses      int64
-	countSortRows             int64
-	countNoIndexUsed          int64
+	countErrors               uint64
+	countWarnings             uint64
+	countRowsAffected         uint64
+	countRowsSent             uint64
+	countRowsExamined         uint64
+	countCreatedTmpDiskTables uint64
+	countCreatedTmpTables     uint64
+	countSortMergePasses      uint64
+	countSortRows             uint64
+	countNoIndexUsed          uint64
 }
 
 type tableLockWaitEventStats struct {
 	schema                        string
 	name                          string
-	countReadNormal               int64
-	countReadWithSharedLocks      int64
-	countReadHighPriority         int64
-	countReadNoInsert             int64
-	countReadExternal             int64
-	countWriteAllowWrite          int64
-	countWriteConcurrentInsert    int64
-	countWriteLowPriority         int64
-	countWriteNormal              int64
-	countWriteExternal            int64
+	countReadNormal               uint64
+	countReadWithSharedLocks      uint64
+	countReadHighPriority         uint64
+	countReadNoInsert             uint64
+	countReadExternal             uint64
+	countWriteAllowWrite          uint64
+	countWriteConcurrentInsert    uint64
+	countWriteLowPriority         uint64
+	countWriteNormal              uint64
+	countWriteExternal            uint64
 	sumTimerReadNormal            int64
 	sumTimerReadWithSharedLocks   int64
 	sumTimerReadHighPriority      int64
@@ -454,10 +454,10 @@ type querySample struct {
 	waitTime           float64
 	statementTimerWait float64
 	traceparent        string
-	// statementTimerStart is TIMER_START from events_statements_current: an
-	// internal, monotonically increasing picosecond counter (not wall-clock
-	// time) that changes only when a new statement begins on this thread.
-	// Used as a stable per-execution key, MySQL's analog of query_start.
+	// statementTimerStart is TIMER_START / 1000 from events_statements_current:
+	// a monotonically increasing nanosecond counter (not wall-clock time) that
+	// changes only when a new statement begins on this thread. Divided in SQL
+	// to prevent int64 overflow after ~107 days of uptime.
 	statementTimerStart int64
 	// blockerDetails is the raw "[{\"thread_id\":..,\"session_id\":..}, ...]" JSON
 	// array produced by querySample.tmpl — one entry per concurrent InnoDB
@@ -479,13 +479,13 @@ type topQuery struct {
 	schemaName      string
 	digest          string
 	digestText      string
-	countStar       int64
+	countStar       uint64
 	sumTimerWaitNs  int64
 	querySampleText string
 	// sumRowsExamined and sumRowsSent are raw cumulative counters from
 	// events_statements_summary_by_digest, diffed the same way as countStar.
-	sumRowsExamined int64
-	sumRowsSent     int64
+	sumRowsExamined uint64
+	sumRowsSent     uint64
 }
 
 // procedureStatement is one finished statement run inside a routine, read from
@@ -1392,7 +1392,7 @@ func (c *mySQLClient) getProcedureDefinitions(routines []topProcedure) ([]proced
 //go:embed templates/querySample.tmpl
 var querySampleTemplate string
 
-func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, error) {
+func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, supportsDataLockWaits bool) ([]querySample, int, error) {
 	tmpl := template.Must(template.New("querySample").Option("missingkey=error").Parse(querySampleTemplate))
 	buf := bytes.Buffer{}
 
@@ -1401,22 +1401,27 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 		"supportsProcesslist":   supportsProcesslist,
 		"supportsDataLockWaits": supportsDataLockWaits,
 	}); err != nil {
-		return nil, fmt.Errorf("failed to execute template: %w", err)
+		return nil, 0, fmt.Errorf("failed to execute template: %w", err)
 	}
 
 	rows, err := c.client.Query(buf.String())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	var samples []querySample
+	// scanErrs collects per-row scan failures so a single malformed row does
+	// not abort the whole batch. We return them joined alongside
+	// the partial result, letting the caller log/surface the mismatch without
+	// discarding the samples that did scan cleanly.
+	var scanErrs []error
 	for rows.Next() {
 		var s querySample
 		dest := make([]any, 0, len(cols))
@@ -1467,11 +1472,16 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 			case "client_program_name":
 				dest = append(dest, &s.clientProgramName)
 			default:
-				return nil, fmt.Errorf("unknown column name %q for query samples", col)
+				return nil, 0, fmt.Errorf("unknown column name %q for query samples", col)
 			}
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+			// Skip the bad row rather than aborting the whole batch,
+			// but record the error so a schema/driver mismatch
+			// that fails every row does not leave the caller with "no
+			// samples" and nothing in the logs.
+			scanErrs = append(scanErrs, fmt.Errorf("scan query sample row: %w", err))
+			continue
 		}
 
 		s.processlistHost, s.clientPort = splitClientHostPort(s.processlistHost)
@@ -1480,10 +1490,10 @@ func (c *mySQLClient) getQuerySamples(limit uint64, supportsProcesslist, support
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return samples, len(scanErrs), errors.Join(append(scanErrs, err)...)
 	}
 
-	return samples, nil
+	return samples, len(scanErrs), errors.Join(scanErrs...)
 }
 
 // splitClientHostPort splits a "host:port" (or "[::1]:port") address, as
