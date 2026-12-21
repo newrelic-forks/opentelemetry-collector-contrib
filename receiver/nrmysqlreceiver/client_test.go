@@ -1128,6 +1128,36 @@ func TestGetTopQueriesSkipsBadRows(t *testing.T) {
 	assert.Equal(t, "db3", queries[1].schemaName)
 }
 
+// TestGetTopQueriesPreservesRowsOnCursorError verifies that when rows.Err() fires mid-iteration
+// the rows already scanned are returned alongside the cursor error.
+func TestGetTopQueriesPreservesRowsOnCursorError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	// RowError(2, err) fires when rows.Next() tries to advance to index 2 (the third row),
+	// so rows 0 and 1 are scanned successfully before the cursor fails.
+	rows := sqlmock.NewRows([]string{
+		"schema_name", "digest", "digest_text", "count_star", "sum_timer_wait",
+		"sum_rows_examined", "sum_rows_sent",
+	}).
+		AddRow("db1", "d1", "SELECT 1", int64(5), int64(1000), int64(0), int64(0)).
+		AddRow("db2", "d2", "SELECT 2", int64(3), int64(500), int64(0), int64(0)).
+		AddRow("db3", "d3", "SELECT 3", int64(7), int64(2000), int64(0), int64(0)).
+		RowError(2, assert.AnError)
+	mock.ExpectQuery(".*").WillReturnRows(rows)
+
+	c := &mySQLClient{client: db}
+	queries, skipped, err := c.getTopQueries(10, 60, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, 0, skipped, "cursor error is not a row scan failure")
+	require.Len(t, queries, 2, "already-scanned rows must be preserved on cursor error")
+	assert.Equal(t, "db1", queries[0].schemaName)
+	assert.Equal(t, "db2", queries[1].schemaName)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // TestIndexIoWaitsQueryColumnOrder guards against the mismatch fixed for index io_waits metrics:
 // getIndexIoWaitsStats scans columns positionally into countDelete, countFetch, countInsert,
 // countUpdate (and the matching time fields), so indexIoWaitsQuery must list the COUNT_ and

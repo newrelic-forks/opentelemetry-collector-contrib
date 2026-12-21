@@ -1426,7 +1426,7 @@ func (m *mySQLScraper) scrapeTopQueries(now pcommon.Timestamp, errs *scrapererro
 		m.logger.Warn("some top query rows were skipped",
 			zap.Int("skipped_rows", skipped),
 			zap.Error(err))
-		errs.AddPartial(skipped, err)
+		errs.AddPartial(max(1, skipped), err)
 	}
 
 	sumTimerWaitNsDiff := make([]int64, len(queries))

@@ -3046,6 +3046,26 @@ func TestScrapeTopQueriesPartialScanError(t *testing.T) {
 	assert.Equal(t, int64(1), warnLogs[0].ContextMap()["skipped_rows"], "skipped_rows field must be present in warning")
 }
 
+// TestScrapeTopQueriesCursorError verifies that when getTopQueries returns partial rows
+// with a cursor error (skipped=0), the scraper still propagates the error rather than
+// silently dropping it via AddPartial(0, err).
+func TestScrapeTopQueriesCursorError(t *testing.T) {
+	mc := &mockClient{
+		topQueriesFile:    "top_queries",
+		topQueriesErr:     assert.AnError,
+		topQueriesSkipped: 0,
+	}
+	s := newTopQueryScraper(t, mc)
+	core, observed := observer.New(zapcore.WarnLevel)
+	s.logger = zap.New(core)
+
+	_, err := s.scrapeTopQueryFunc(t.Context())
+	require.Error(t, err, "cursor error must be reported even when skipped=0")
+
+	warnLogs := observed.FilterMessage("some top query rows were skipped").All()
+	require.Len(t, warnLogs, 1, "expected one warning log for the cursor error")
+}
+
 // TestScrapeQuerySamplesExplainPlan verifies that scrapeQuerySamples emits the
 // correct attributes on query_sample events. mysql.query_plan belongs only on
 // top_query events; scrapeQuerySampleFunc never calls explainQuery.
