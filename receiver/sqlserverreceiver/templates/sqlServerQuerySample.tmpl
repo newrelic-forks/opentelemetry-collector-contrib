@@ -9,7 +9,7 @@ SELECT
   HOST_NAME() AS [computer_name],
   DB_NAME(r.database_id) AS db_name,
   ISNULL(c.client_net_address, '') AS client_address,
-  ISNULL(CAST(c.client_tcp_port AS NVARCHAR(10)), '') AS client_port,
+  ISNULL(c.client_tcp_port, '') AS client_port,
   CONVERT(NVARCHAR(33), TODATETIMEOFFSET(r.start_time, ts.tz_offset), 126) AS query_start,
   s.session_id,
   s.STATUS AS session_status,
