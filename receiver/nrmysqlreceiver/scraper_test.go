@@ -3062,8 +3062,8 @@ func TestScrapeTopQueriesCursorError(t *testing.T) {
 	_, err := s.scrapeTopQueryFunc(t.Context())
 	require.Error(t, err, "cursor error must be reported even when skipped=0")
 
-	warnLogs := observed.FilterMessage("some top query rows were skipped").All()
-	require.Len(t, warnLogs, 1, "expected one warning log for the cursor error")
+	warnLogs := observed.FilterMessage("top query cursor error; partial results returned").All()
+	require.Len(t, warnLogs, 1, "expected cursor-error warning log when skipped=0")
 }
 
 // TestScrapeQuerySamplesExplainPlan verifies that scrapeQuerySamples emits the
