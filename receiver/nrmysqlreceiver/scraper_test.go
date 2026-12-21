@@ -1728,6 +1728,8 @@ type mockClient struct {
 	replicaStatusFile            string
 	querySamplesFile             string
 	topQueriesFile               string
+	topQueriesErr                error
+	topQueriesSkipped            int
 	topProcedures                []topProcedure
 	topProceduresErr             error
 	procedureStatements          []procedureStatement
@@ -1781,8 +1783,8 @@ func (c *queryPlanSpyClient) getQuerySamples(uint64, bool, bool) ([]querySample,
 	return c.querySamples, 0, nil
 }
 
-func (c *queryPlanSpyClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
-	return c.topQueries, nil
+func (c *queryPlanSpyClient) getTopQueries(uint64, uint64, bool) ([]topQuery, int, error) {
+	return c.topQueries, 0, nil
 }
 
 func (c *queryPlanSpyClient) explainQuery(_, _, _, _ string, _ *zap.Logger) string {
@@ -2183,11 +2185,11 @@ func (c *mockClient) getQuerySamples(uint64, bool, bool) ([]querySample, int, er
 	return samples, 0, nil
 }
 
-func (c *mockClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
+func (c *mockClient) getTopQueries(uint64, uint64, bool) ([]topQuery, int, error) {
 	var queries []topQuery
 	file, err := os.Open(filepath.Join("testdata", "scraper", c.topQueriesFile+".txt"))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer file.Close()
 
@@ -2215,7 +2217,7 @@ func (c *mockClient) getTopQueries(uint64, uint64, bool) ([]topQuery, error) {
 		queries = append(queries, q)
 	}
 
-	return queries, nil
+	return queries, c.topQueriesSkipped, c.topQueriesErr
 }
 
 func (c *mockClient) explainQuery(digestText, sampleStatement, _, _ string, _ *zap.Logger) string {
@@ -3013,6 +3015,55 @@ func TestScrapeTopQueriesRowsExaminedSent(t *testing.T) {
 		require.True(t, ok, "mysql.events_statements_summary_by_digest.returned_rows must be present")
 		assert.Equal(t, int64(1), sentVal.Int())
 	})
+}
+
+// TestScrapeTopQueriesPartialScanError verifies that when getTopQueries returns both
+// rows and an error (some rows were skipped due to scan failures), the scraper logs a
+// warning and continues processing the good rows instead of aborting.
+func TestScrapeTopQueriesPartialScanError(t *testing.T) {
+	const schema = "mysql"
+	const digest = "c16f24f908846019a741db580f6545a5933e9435a7cf1579c50794a6ca287739"
+
+	mc := &mockClient{
+		topQueriesFile:    "top_queries",
+		topQueriesErr:     errors.New("scan error on row 2: value out of range"),
+		topQueriesSkipped: 1,
+	}
+	s := newTopQueryScraper(t, mc)
+	core, observed := observer.New(zapcore.WarnLevel)
+	s.logger = zap.New(core)
+
+	s.cacheAndDiff(schema, digest, "count_star", 1)
+	s.cacheAndDiff(schema, digest, "sum_timer_wait", 1)
+
+	logs, err := s.scrapeTopQueryFunc(t.Context())
+	require.Error(t, err, "partial scan error should be reported")
+	assert.Positive(t, logs.LogRecordCount(), "good rows must still be emitted despite the error")
+
+	warnLogs := observed.FilterMessage("some top query rows were skipped").All()
+	require.Len(t, warnLogs, 1, "expected one warning log for the skipped row")
+	assert.Equal(t, zapcore.WarnLevel, warnLogs[0].Level)
+	assert.Equal(t, int64(1), warnLogs[0].ContextMap()["skipped_rows"], "skipped_rows field must be present in warning")
+}
+
+// TestScrapeTopQueriesCursorError verifies that when getTopQueries returns partial rows
+// with a cursor error (skipped=0), the scraper still propagates the error rather than
+// silently dropping it via AddPartial(0, err).
+func TestScrapeTopQueriesCursorError(t *testing.T) {
+	mc := &mockClient{
+		topQueriesFile:    "top_queries",
+		topQueriesErr:     assert.AnError,
+		topQueriesSkipped: 0,
+	}
+	s := newTopQueryScraper(t, mc)
+	core, observed := observer.New(zapcore.WarnLevel)
+	s.logger = zap.New(core)
+
+	_, err := s.scrapeTopQueryFunc(t.Context())
+	require.Error(t, err, "cursor error must be reported even when skipped=0")
+
+	warnLogs := observed.FilterMessage("top query cursor error; partial results returned").All()
+	require.Len(t, warnLogs, 1, "expected cursor-error warning log when skipped=0")
 }
 
 // TestScrapeQuerySamplesExplainPlan verifies that scrapeQuerySamples emits the

@@ -1085,10 +1085,77 @@ func TestGetTopQueriesOverflow(t *testing.T) {
 	defer db.Close()
 
 	c := &mySQLClient{client: db}
-	queries, err := c.getTopQueries(10, 60, true)
-	require.NoError(t, err, "NR-660610: overflow value must not cause a scan error after FLOOR fix")
+	queries, _, err := c.getTopQueries(10, 60, true)
+	require.NoError(t, err, "overflow value must not cause a scan error after FLOOR fix")
 	require.Len(t, queries, 1)
 	assert.Equal(t, postFloorNs, queries[0].sumTimerWaitNs)
+}
+
+var (
+	registerTopQueryBadRowDriverOnce sync.Once
+	sharedTopQueryBadRowDriver       *topQueryOverflowDriver
+)
+
+// TestGetTopQueriesSkipsBadRows verifies that when a row fails to scan, the
+// remaining good rows are still returned alongside an error.
+func TestGetTopQueriesSkipsBadRows(t *testing.T) {
+	const driverName = "nrmysql-topquery-badrow-test"
+	registerTopQueryBadRowDriverOnce.Do(func() {
+		sharedTopQueryBadRowDriver = &topQueryOverflowDriver{}
+		sql.Register(driverName, sharedTopQueryBadRowDriver)
+	})
+
+	newDB := func(t *testing.T, rows [][]driver.Value) *sql.DB {
+		t.Helper()
+		sharedTopQueryBadRowDriver.rows = rows
+		db, err := sql.Open(driverName, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+
+	db := newDB(t, [][]driver.Value{
+		{"db1", "d1", "SELECT 1", int64(5), int64(1000), "SELECT 1", int64(0), int64(0)},
+		{"db2", "d2", "SELECT 2", "not-a-number", int64(500), "SELECT 2", int64(0), int64(0)},
+		{"db3", "d3", "SELECT 3", int64(7), int64(2000), "SELECT 3", int64(0), int64(0)},
+	})
+	c := &mySQLClient{client: db}
+	queries, skipped, err := c.getTopQueries(10, 60, true)
+	require.Error(t, err, "scan error for the bad row should be returned")
+	assert.Equal(t, 1, skipped, "one bad row should be counted as skipped")
+	require.Len(t, queries, 2, "the two good rows must still be returned")
+	assert.Equal(t, "db1", queries[0].schemaName)
+	assert.Equal(t, "db3", queries[1].schemaName)
+}
+
+// TestGetTopQueriesPreservesRowsOnCursorError verifies that when rows.Err() fires mid-iteration
+// the rows already scanned are returned alongside the cursor error.
+func TestGetTopQueriesPreservesRowsOnCursorError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	// RowError(2, err) fires when rows.Next() tries to advance to index 2 (the third row),
+	// so rows 0 and 1 are scanned successfully before the cursor fails.
+	rows := sqlmock.NewRows([]string{
+		"schema_name", "digest", "digest_text", "count_star", "sum_timer_wait",
+		"sum_rows_examined", "sum_rows_sent",
+	}).
+		AddRow("db1", "d1", "SELECT 1", int64(5), int64(1000), int64(0), int64(0)).
+		AddRow("db2", "d2", "SELECT 2", int64(3), int64(500), int64(0), int64(0)).
+		AddRow("db3", "d3", "SELECT 3", int64(7), int64(2000), int64(0), int64(0)).
+		RowError(2, assert.AnError)
+	mock.ExpectQuery(".*").WillReturnRows(rows)
+
+	c := &mySQLClient{client: db}
+	queries, skipped, err := c.getTopQueries(10, 60, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, 0, skipped, "cursor error is not a row scan failure")
+	require.Len(t, queries, 2, "already-scanned rows must be preserved on cursor error")
+	assert.Equal(t, "db1", queries[0].schemaName)
+	assert.Equal(t, "db2", queries[1].schemaName)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 // TestGetQuerySamplesTimerStartFloorDivision verifies that querySample.tmpl uses

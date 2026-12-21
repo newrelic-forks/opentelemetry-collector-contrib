@@ -9,6 +9,7 @@ including confirmation of which breaking changes from [CHANGELOG.md](./CHANGELOG
 
 ### 🧰 Bug fixes 🧰
 
+- `receiver/nrmysql`: Isolate per-row scan failures in top query collection so a single bad row no longer drops the whole batch.
 - `receiver/nrmysql` ([#335](https://github.com/newrelic-forks/opentelemetry-collector-contrib/pull/335)):
   fix BIGINT UNSIGNED overflow in query samples and metrics. `TIMER_START` now scans as
   nanoseconds via `FLOOR(TIMER_START / 1000)`. In-progress wait arithmetic uses
