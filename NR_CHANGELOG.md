@@ -5,6 +5,18 @@ including confirmation of which breaking changes from [CHANGELOG.md](./CHANGELOG
 
 <!-- next version -->
 
+## Unreleased
+
+### 🧰 Bug fixes 🧰
+
+- `receiver/nrmysql` ([#335](https://github.com/newrelic-forks/opentelemetry-collector-contrib/pull/335)):
+  fix BIGINT UNSIGNED overflow in query samples and metrics. `TIMER_START` now scans as
+  nanoseconds via `FLOOR(TIMER_START / 1000)`. In-progress wait arithmetic uses
+  `CAST(... AS DECIMAL(20,0))` to prevent MySQL `ERROR 1690` after ~213 days of uptime.
+  Per-row scan errors in `getQuerySamples` are now isolated so a single bad row no longer
+  drops the whole batch. `COUNT_*` and row-count fields across all `nrmysql` scrapers are
+  now scanned as `uint64` to match MySQL `BIGINT UNSIGNED`.
+
 ## v0.166.1
 
 ### 🛑 Breaking changes 🛑
