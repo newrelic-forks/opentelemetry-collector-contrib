@@ -58,6 +58,27 @@ When configured to directly connect to the SQL Server instance, the user must ha
 > `sys.dm_exec_procedure_stats.total_spills` became available. On older builds the event
 > reports nothing and logs an error; the other events are unaffected.
 
+5. To collect the `db.server.table_metadata` and `db.server.view_metadata` events, the login
+   needs `CONNECT ANY DATABASE` and `VIEW ANY DEFINITION` (or `VIEW DEFINITION` in each
+   database to monitor). Without `VIEW DEFINITION` SQL Server returns no tables or views instead
+   of an error, so the receiver logs a warning for a database that yields none. No stored
+   procedure installation or admin-equivalent role is required.
+
+> [!NOTE]
+> Both events need SQL Server 2017 or later and databases at compatibility level 130 or
+> higher. Other databases are skipped and reported in a partial error that names them.
+>
+> A failure in one database does not stop the others. Failed databases are retried at most
+> once per minute, or per collection interval when that is shorter. A missing grant or a
+> skipped database is not retried before the next collection interval.
+>
+> On Azure SQL Database, `CONNECT ANY DATABASE` does not apply, since a connection is already
+> scoped to a single database.
+>
+> A column reports `max_length` (in bytes, `-1` for `max` types) only for `char`, `varchar`,
+> `nchar`, `nvarchar`, `binary` and `varbinary`, `precision` only for `decimal` and `numeric`,
+> and `scale` only for `decimal`, `numeric`, `datetime2`, `time` and `datetimeoffset`.
+
 ## Configuration
 
 > **Note:** This receiver was renamed from `sqlserver` to `sql_server` to match the snake_case naming convention.
@@ -85,6 +106,10 @@ sql_server:
       enabled: true
     db.server.query_plan:
       enabled: true
+    db.server.table_metadata:
+      enabled: true
+    db.server.view_metadata:
+      enabled: false
   top_query_collection:                        # this collection exports the most expensive queries as logs
     lookback_time: 60s                         # which time window should we look for the top queries
     max_query_sample_count: 1000               # maximum number query we store in cache for top queries.
@@ -96,6 +121,14 @@ sql_server:
     max_procedure_sample_count: 1000           # maximum number of procedures to consider as candidates in a single run.
     top_procedure_count: 250                   # The maximum number of procedures to report in a single run.
     collection_interval: 60s                   # collection interval for top procedure collection specifically
+  table_metadata_collection:                    # this collection exports table structure inventory as logs
+    max_tables: 300                             # maximum number of tables to report per database per poll
+    collection_interval: 10m                    # collection interval for table metadata specifically
+    query_timeout: 60s                          # time limit for each per-database query
+  view_metadata_collection:                     # this collection exports view structure inventory as logs
+    max_views: 1000                             # maximum number of views to report per database per poll
+    collection_interval: 10m                    # collection interval for view metadata specifically
+    query_timeout: 60s                          # time limit for each per-database query
 ```
 
 The following settings are optional:
@@ -124,6 +157,27 @@ The following settings are optional:
     same window (derived automatically from the time since the last successful scrape, with no
     separate setting to tune), so a procedure is only sampled if it executed recently, not merely
     because it has a large lifetime total.
+- `table_metadata_collection` (optional): Tunes the `db.server.table_metadata` event.
+  - `max_tables` (default = `300`, must be greater than 0): The maximum number of tables to
+    report per database per poll, to bound worst-case payload size on very large schemas. Tables
+    are selected deterministically (ordered by schema name, then table name). When a database
+    has more, the receiver logs one warning naming the database and the limit.
+  - `query_timeout` (default = `60s`, must be greater than 0): The time limit for each
+    per-database query, which is also used as the lock timeout of that query.
+  - `collection_interval` (default = `10m`): The interval at which table metadata should be
+    emitted by this receiver, independently of the global `collection_interval`. As with
+    `top_procedure_collection.collection_interval`, a value below the global interval has no
+    effect; the scraper still runs on the global interval and skips collection until this much
+    time has passed since the last run. Table and view structure changes only on DDL, so this
+    defaults to a much longer interval than the query-performance events above.
+- `view_metadata_collection` (optional): Tunes the `db.server.view_metadata` event, which is
+  disabled by default.
+  - `max_views` (default = `1000`, must be greater than 0): The maximum number of views to
+    report per database per poll, same reasoning as `table_metadata_collection.max_tables`.
+  - `query_timeout` (default = `60s`, must be greater than 0): Same semantics as
+    `table_metadata_collection.query_timeout`.
+  - `collection_interval` (default = `10m`): Same semantics as
+    `table_metadata_collection.collection_interval`.
 
 Direct connection options (optional, but all must be specified to enable):
 - `username`: The username used to connect to the SQL Server instance.

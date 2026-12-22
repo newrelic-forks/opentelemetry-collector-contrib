@@ -92,6 +92,15 @@ type sqlServerScraperHelper struct {
 	dbVersion                 string
 	instanceInfoFunc          func(context.Context, *zap.Logger) (version, edition string, resolved bool)
 	databaseFilter            databaseFilter
+
+	// Databases whose last metadata collection failed and are retried at the next
+	// tick; retryAllDatabases is set when the databases could not be listed.
+	retryDatabases    map[string]struct{}
+	retryAllDatabases bool
+	// retryNotBefore spaces the retries; a retry is not attempted before it.
+	retryNotBefore time.Time
+	// openSession pins a connection for one database's metadata queries. Tests replace it.
+	openSession func(context.Context) (metadataSession, error)
 }
 
 var (
@@ -306,6 +315,20 @@ func (s *sqlServerScraperHelper) ScrapeLogs(ctx context.Context) (plog.Logs, err
 			return plog.NewLogs(), nil
 		}
 		resources, err = s.recordDatabaseTopProcedure(ctx)
+	case getSQLServerTableMetadataQuery():
+		full, run := s.metadataRun(s.config.TableMetadataCollection.CollectionInterval)
+		if !run {
+			s.logger.Debug("Skipping the collection of table metadata because the collection interval has not elapsed and no database needs a retry")
+			return plog.NewLogs(), nil
+		}
+		resources, err = s.recordTableMetadata(ctx, full)
+	case getSQLServerViewMetadataQuery():
+		full, run := s.metadataRun(s.config.ViewMetadataCollection.CollectionInterval)
+		if !run {
+			s.logger.Debug("Skipping the collection of view metadata because the collection interval has not elapsed and no database needs a retry")
+			return plog.NewLogs(), nil
+		}
+		resources, err = s.recordViewMetadata(ctx, full)
 	default:
 		return plog.Logs{}, fmt.Errorf("Attempted to get logs from unsupported query: %s", s.sqlQuery)
 	}

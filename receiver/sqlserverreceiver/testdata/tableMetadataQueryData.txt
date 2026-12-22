@@ -1,0 +1,28 @@
+[
+  {
+    "database_name": "AdventureWorks",
+    "schema_name": "dbo",
+    "owner_name": "db_owner_role",
+    "table_id": "1001",
+    "table_name": "Orders",
+    "partition_count": "1",
+    "columns_json": "[{\"name\":\"order_id\",\"data_type\":\"int\",\"default\":null,\"nullable\":false},{\"name\":\"customer_id\",\"data_type\":\"int\",\"default\":null,\"nullable\":false},{\"name\":\"amount\",\"data_type\":\"decimal\",\"precision\":10,\"scale\":2,\"default\":null,\"nullable\":true},{\"name\":\"created_at\",\"data_type\":\"datetime2\",\"scale\":7,\"default\":null,\"nullable\":true},{\"name\":\"status\",\"data_type\":\"varchar\",\"max_length\":20,\"default\":\"('pending')\",\"nullable\":true}]",
+    "indexes_json": "[{\"name\":\"PK_Orders\",\"type\":1,\"is_unique\":true,\"is_primary_key\":true,\"is_unique_constraint\":false,\"is_disabled\":false,\"filter_definition\":null,\"key_columns\":\"order_id\",\"included_columns\":null}]",
+    "foreign_keys_json": "[{\"foreign_key_name\":\"fk_order_customer\",\"referencing_table\":\"Orders\",\"referencing_column\":\"customer_id\",\"referenced_schema\":\"dbo\",\"referenced_table\":\"Customers\",\"referenced_column\":\"customer_id\",\"delete_action\":\"NO_ACTION\",\"update_action\":\"NO_ACTION\"}]",
+    "computer_name": "test-computer",
+    "sql_instance": "test-instance"
+  },
+  {
+    "database_name": "AdventureWorks",
+    "schema_name": "dbo",
+    "owner_name": "db_owner_role",
+    "table_id": "1002",
+    "table_name": "Customers",
+    "partition_count": "1",
+    "columns_json": "[{\"name\":\"customer_id\",\"data_type\":\"int\",\"default\":null,\"nullable\":false}]",
+    "indexes_json": "",
+    "foreign_keys_json": "",
+    "computer_name": "test-computer",
+    "sql_instance": "test-instance"
+  }
+]

@@ -228,6 +228,119 @@ func TestValidate(t *testing.T) {
 			expectedSuccess: false,
 		},
 		{
+			desc: "config with negative table metadata collection interval",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				TableMetadataCollection: TableMetadataCollection{
+					CollectionInterval: -1 * time.Second,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with zero MaxTables while the event is enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    tableMetadataEnabledLogsConfig(),
+				TableMetadataCollection: TableMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxTables:          0,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "valid table metadata config with the event enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    tableMetadataEnabledLogsConfig(),
+				TableMetadataCollection: TableMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxTables:          300,
+					QueryTimeout:       60 * time.Second,
+				},
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "config with negative view metadata collection interval",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				ViewMetadataCollection: ViewMetadataCollection{
+					CollectionInterval: -1 * time.Second,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "config with zero MaxViews while the event is enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    viewMetadataEnabledLogsConfig(),
+				ViewMetadataCollection: ViewMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxViews:           0,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "valid view metadata config with the event enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    viewMetadataEnabledLogsConfig(),
+				ViewMetadataCollection: ViewMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxViews:           1000,
+					QueryTimeout:       60 * time.Second,
+				},
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "table metadata zero query_timeout while the event is enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    tableMetadataEnabledLogsConfig(),
+				TableMetadataCollection: TableMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxTables:          300,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
+			desc: "table metadata query_timeout ignored while the event is disabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				TableMetadataCollection: TableMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+				},
+			},
+			expectedSuccess: true,
+		},
+		{
+			desc: "view metadata zero query_timeout while the event is enabled",
+			cfg: &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+				ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
+				LogsBuilderConfig:    viewMetadataEnabledLogsConfig(),
+				ViewMetadataCollection: ViewMetadataCollection{
+					CollectionInterval: 600 * time.Second,
+					MaxViews:           1000,
+				},
+			},
+			expectedSuccess: false,
+		},
+		{
 			desc: "config with invalid LookbackTime",
 			cfg: &Config{
 				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
@@ -412,4 +525,38 @@ func topProcedureEnabledLogsConfig() metadata.LogsBuilderConfig {
 	cfg := metadata.DefaultLogsBuilderConfig()
 	cfg.Events.DbServerTopProcedure.Enabled = true
 	return cfg
+}
+
+func tableMetadataEnabledLogsConfig() metadata.LogsBuilderConfig {
+	cfg := metadata.DefaultLogsBuilderConfig()
+	cfg.Events.DbServerTableMetadata.Enabled = true
+	return cfg
+}
+
+func viewMetadataEnabledLogsConfig() metadata.LogsBuilderConfig {
+	cfg := metadata.DefaultLogsBuilderConfig()
+	cfg.Events.DbServerViewMetadata.Enabled = true
+	return cfg
+}
+
+func TestLoadConfigMetadataCollectionQueryTimeout(t *testing.T) {
+	t.Run("custom values", func(t *testing.T) {
+		cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config_metadata_collection.yaml"))
+		require.NoError(t, err)
+		cfg := NewFactory().CreateDefaultConfig().(*Config)
+		sub, err := cm.Sub("sqlserver/custom")
+		require.NoError(t, err)
+		require.NoError(t, sub.Unmarshal(cfg))
+		assert.Equal(t, 30*time.Second, cfg.TableMetadataCollection.QueryTimeout)
+		assert.Equal(t, 45*time.Second, cfg.ViewMetadataCollection.QueryTimeout)
+	})
+
+	t.Run("bad duration", func(t *testing.T) {
+		cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config_metadata_collection.yaml"))
+		require.NoError(t, err)
+		cfg := NewFactory().CreateDefaultConfig().(*Config)
+		sub, err := cm.Sub("sqlserver/bad")
+		require.NoError(t, err)
+		assert.Error(t, sub.Unmarshal(cfg))
+	})
 }
