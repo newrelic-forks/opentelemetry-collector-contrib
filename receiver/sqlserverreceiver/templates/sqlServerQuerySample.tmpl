@@ -80,7 +80,7 @@ CROSS APPLY (
     CAST(CAST(_sdo AS DATETIME2(3)) AS DATETIME) AS now_gd
   FROM (SELECT SYSDATETIMEOFFSET() AS _sdo) AS _t
 ) AS ts
-OUTER APPLY sys.dm_exec_sql_text(r.plan_handle) AS o
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS o
 OUTER APPLY (
   SELECT ib2.event_info
   FROM sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib2
