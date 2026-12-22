@@ -210,6 +210,9 @@ previous behavior exactly.
 `db.server.query_plan` is sourced from the same query as `db.server.top_query` and only splits the
 plan out of it, so it collects nothing unless `db.server.top_query` is enabled too.
 
+A plan nested deeper than 128 levels is reported like any other plan. SQL Server can't return
+such a plan as `xml`, so earlier versions of the receiver reported it as an empty string.
+
 `db.server.procedure_definition` captures the DDL definition of each stored procedure observed in
 `db.server.top_procedure` during the same collection interval. It correlates with
 `db.server.top_procedure` via `sqlserver.procedure_id` + `db.namespace`. An empty string is
