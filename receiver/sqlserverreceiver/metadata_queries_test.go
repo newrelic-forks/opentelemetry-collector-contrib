@@ -97,9 +97,10 @@ func TestTableMetadataQueryTextOrdersFinalSelect(t *testing.T) {
 	assert.True(t, strings.HasSuffix(final, "ORDER BY st.schema_name, st.table_name;"), final)
 }
 
-func TestTableMetadataQueryTextLimitsPartitionCTE(t *testing.T) {
-	query := getSQLServerTableMetadataQuery()
-	assert.Contains(t, normalized(cteBody(t, query, "partition_counts")), "object_id IN (SELECT table_id FROM schema_tables)")
+func TestTableMetadataQueryTextCountsPartitionsPerTable(t *testing.T) {
+	query := normalized(getSQLServerTableMetadataQuery())
+	assert.Contains(t, query, "(SELECT COUNT(*) FROM sys.partitions WHERE object_id = st.table_id AND index_id IN (0, 1)) AS partition_count")
+	assert.NotContains(t, query, "partition_counts")
 }
 
 func TestTableMetadataQueryTextKeepsOrderedForeignKeyAggregation(t *testing.T) {

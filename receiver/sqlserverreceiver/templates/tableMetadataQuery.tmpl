@@ -25,19 +25,13 @@ schema_tables AS (
 	FROM tables t
 	JOIN schemas s ON t.schema_id = s.schema_id
 	ORDER BY s.schema_name, t.table_name
-),
-partition_counts AS (
-	SELECT object_id AS table_id, COUNT(*) AS partition_count
-	FROM sys.partitions
-	WHERE index_id IN (0, 1) AND object_id IN (SELECT table_id FROM schema_tables)
-	GROUP BY object_id
 )
 SELECT
 	REPLACE(@@SERVERNAME,'\',':') AS sql_instance,
 	HOST_NAME() AS computer_name,
 	DB_NAME() AS database_name,
 	st.schema_name, st.owner_name, st.table_id, st.table_name,
-	ISNULL(pj.partition_count, 1) AS partition_count,
+	(SELECT COUNT(*) FROM sys.partitions WHERE object_id = st.table_id AND index_id IN (0, 1)) AS partition_count,
 	(
 		SELECT c.name, t.name AS data_type,
 			   CASE WHEN TYPE_NAME(c.system_type_id) IN ('binary', 'char', 'nchar', 'nvarchar', 'varbinary', 'varchar') THEN c.max_length END AS max_length,
@@ -96,5 +90,4 @@ SELECT
 		FOR JSON PATH
 	) AS foreign_keys_json
 FROM schema_tables st
-LEFT JOIN partition_counts pj ON st.table_id = pj.table_id
 ORDER BY st.schema_name, st.table_name;
