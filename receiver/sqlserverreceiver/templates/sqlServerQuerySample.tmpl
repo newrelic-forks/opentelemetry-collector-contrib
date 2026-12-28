@@ -10,7 +10,7 @@ SELECT
   DB_NAME(r.database_id) AS db_name,
   ISNULL(c.client_net_address, '') AS client_address,
   ISNULL(c.client_tcp_port, '') AS client_port,
-  CONVERT(NVARCHAR(33), TODATETIMEOFFSET(r.start_time, ts.tz_offset), 126) AS query_start,
+  CONVERT(NVARCHAR, TODATETIMEOFFSET(r.start_time, ts.tz_offset), 126) AS query_start,
   s.session_id,
   s.STATUS AS session_status,
   r.STATUS AS request_status,
@@ -31,12 +31,12 @@ SELECT
   r.blocking_session_id,
   CASE
     WHEN r.blocking_session_id > 0 AND r.wait_time > 0
-      THEN CONVERT(NVARCHAR(33), TODATETIMEOFFSET(DATEADD(MILLISECOND, -r.wait_time, ts.now_gd), ts.tz_offset), 126)
+      THEN CONVERT(NVARCHAR, TODATETIMEOFFSET(DATEADD(MILLISECOND, -r.wait_time, ts.now_gd), ts.tz_offset), 126)
     ELSE ''
   END AS blocking_start_time,
   CASE
     WHEN r.wait_type IS NOT NULL
-      THEN CONVERT(NVARCHAR(33), TODATETIMEOFFSET(CAST(DATEADD(MILLISECOND, -r.wait_time, ts.now_dt) AS DATETIME2(0)), ts.tz_offset), 126)
+      THEN CONVERT(NVARCHAR, TODATETIMEOFFSET(CAST(DATEADD(MILLISECOND, -r.wait_time, ts.now_dt) AS DATETIME2(0)), ts.tz_offset), 126)
     ELSE ''
   END AS wait_start_time,
   ISNULL(r.wait_type, '') AS wait_type,
@@ -60,7 +60,7 @@ SELECT
   ISNULL(r.context_info, 0x) AS context_info,
   s.login_name AS username,
   ISNULL(s.program_name, '') AS client_app_name,
-  CONVERT(NVARCHAR(33), TODATETIMEOFFSET(s.login_time, ts.tz_offset), 126) AS session_start_time,
+  CONVERT(NVARCHAR, TODATETIMEOFFSET(s.login_time, ts.tz_offset), 126) AS session_start_time,
   CASE WHEN s.login_time > DATEADD(YEAR, -60, ts.now_gd)
     THEN DATEDIFF(SECOND, s.login_time, ts.now_gd)
     ELSE 0
