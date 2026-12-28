@@ -1,0 +1,17 @@
+# One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
+change_type: bug_fix
+
+# The name of the component, or a single word describing the area of concern, (e.g. receiver/filelog)
+component: receiver/nrmysql
+
+# A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
+note: Report `mysql.events_statements_summary_by_digest.count_star`, `mysql.events_statements_summary_by_digest.examined_rows` and `mysql.events_statements_summary_by_digest.returned_rows` on `db.server.top_query` over the same interval as `mysql.events_statements_summary_by_digest.sum_timer_wait`.
+
+# Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
+issues: [665429]
+
+# (Optional) One or more lines of additional information to render under the primary note.
+subtext: |
+  Tracked internally as NR-665429.
+
+change_logs: [user]
