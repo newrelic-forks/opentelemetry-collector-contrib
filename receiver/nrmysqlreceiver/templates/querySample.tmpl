@@ -191,6 +191,18 @@ WHERE
     thread.processlist_state IS NOT NULL
     AND thread.processlist_command NOT IN ('Sleep', 'Daemon')
     AND thread.processlist_id != CONNECTION_ID()
+    -- events_statements_current keeps a thread's last statement after it ends.
+    -- A replica applier working through row events has no running statement
+    -- but has an open transaction.
+    AND (
+        statement.end_event_id IS NULL
+        OR EXISTS (
+            SELECT 1
+            FROM performance_schema.events_transactions_current AS trx
+            WHERE trx.thread_id = thread.thread_id
+                AND trx.state = 'ACTIVE'
+        )
+    )
     AND (wait.EVENT_NAME != 'idle' OR wait.EVENT_NAME IS NULL)
     AND (wait.operation != 'idle' OR wait.operation IS NULL)
     -- events_waits_current can have multiple rows per thread, thus we use EVENT_ID to identify the row we want to use.
