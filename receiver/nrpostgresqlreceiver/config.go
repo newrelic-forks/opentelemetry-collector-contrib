@@ -44,6 +44,16 @@ var explainFunctionNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[
 // db.server.query_plan is collected as part of top query collection, so on its own it reports nothing.
 var errQueryPlanWithoutTopQuery = errors.New("`db.server.query_plan` requires `db.server.top_query` to be enabled")
 
+// db.server.procedure_definition describes the routines db.server.top_procedure reports, so on its own
+// it reports nothing.
+var errProcedureDefinitionWithoutTopProcedure = errors.New("`db.server.procedure_definition` requires `db.server.top_procedure` to be enabled")
+
+const (
+	maxProcedureSampleCount = 10000
+	// maxDefinitionLength bounds definition_max_length, which is converted to int when a body is truncated.
+	maxDefinitionLength = 100000
+)
+
 type TopQueryCollection struct {
 	MaxRowsPerQuery        int64         `mapstructure:"max_rows_per_query"`
 	TopNQuery              int64         `mapstructure:"top_n_query"`
@@ -58,6 +68,23 @@ type TopQueryCollection struct {
 	ExplainFunctionCacheTTL time.Duration `mapstructure:"explain_function_cache_ttl"`
 	// AllowedCommentKeys are SQL comment keys extracted into db.query.comment_tags.
 	AllowedCommentKeys []string `mapstructure:"allowed_comment_keys"`
+	// prevent unkeyed literal initialization
+	_ struct{}
+}
+
+// TopProcedureCollection configures function and procedure collection.
+type TopProcedureCollection struct {
+	// MaxProcedureSampleCount is the number of routines read from each database, in order of their
+	// total elapsed time since the statistics were last reset.
+	MaxProcedureSampleCount uint64 `mapstructure:"max_procedure_sample_count"`
+	// TopProcedureCount is the number of routines reported across all databases, ranked by their
+	// elapsed time since the previous collection.
+	TopProcedureCount uint64 `mapstructure:"top_procedure_count"`
+	// CollectionInterval is how often routines are collected.
+	CollectionInterval time.Duration `mapstructure:"collection_interval"`
+	// DefinitionMaxLength caps the characters of the obfuscated body reported on
+	// db.server.procedure_definition.
+	DefinitionMaxLength uint64 `mapstructure:"definition_max_length"`
 	// prevent unkeyed literal initialization
 	_ struct{}
 }
@@ -79,14 +106,15 @@ type Config struct {
 	// ConnectDatabase is the connection target for cluster-wide queries.
 	// Defaults to "postgres" (see createDefaultConfig). Independent of
 	// Databases (the reporting scope).
-	ConnectDatabase       string                        `mapstructure:"connect_database"`
-	AddrConfig            confignet.AddrConfig          `mapstructure:",squash"`       // provides Endpoint and Transport
-	ClientConfig          configtls.ClientConfig        `mapstructure:"tls,omitempty"` // provides SSL details
-	ConnectionPool        ConnectionPool                `mapstructure:"connection_pool,omitempty"`
-	MetricsBuilderConfig  metadata.MetricsBuilderConfig `mapstructure:",squash"`
-	LogsBuilderConfig     metadata.LogsBuilderConfig    `mapstructure:",squash"`
-	QuerySampleCollection QuerySampleCollection         `mapstructure:"query_sample_collection,omitempty"`
-	TopQueryCollection    TopQueryCollection            `mapstructure:"top_query_collection,omitempty"`
+	ConnectDatabase        string                        `mapstructure:"connect_database"`
+	AddrConfig             confignet.AddrConfig          `mapstructure:",squash"`       // provides Endpoint and Transport
+	ClientConfig           configtls.ClientConfig        `mapstructure:"tls,omitempty"` // provides SSL details
+	ConnectionPool         ConnectionPool                `mapstructure:"connection_pool,omitempty"`
+	MetricsBuilderConfig   metadata.MetricsBuilderConfig `mapstructure:",squash"`
+	LogsBuilderConfig      metadata.LogsBuilderConfig    `mapstructure:",squash"`
+	QuerySampleCollection  QuerySampleCollection         `mapstructure:"query_sample_collection,omitempty"`
+	TopQueryCollection     TopQueryCollection            `mapstructure:"top_query_collection,omitempty"`
+	TopProcedureCollection TopProcedureCollection        `mapstructure:"top_procedure_collection,omitempty"`
 	// DBAuth optionally sources the connection credential from a db_auth provider
 	// extension (e.g. AWS IAM) instead of a static password. When set, the provider
 	// supplies the password at connection-open time. Mutually exclusive with the
@@ -160,6 +188,40 @@ func (cfg *Config) Validate() error {
 		err = multierr.Append(err, errQueryPlanWithoutTopQuery)
 	}
 
+	err = multierr.Append(err, cfg.validateTopProcedureCollection())
+
+	return err
+}
+
+func (cfg *Config) validateTopProcedureCollection() error {
+	var err error
+	events := cfg.LogsBuilderConfig.Events
+	procedures := cfg.TopProcedureCollection
+	if procedures.MaxProcedureSampleCount > maxProcedureSampleCount {
+		err = multierr.Append(err, fmt.Errorf("invalid config: 'top_procedure_collection.max_procedure_sample_count' must be between 1 and %d", maxProcedureSampleCount))
+	}
+	if procedures.TopProcedureCount > procedures.MaxProcedureSampleCount {
+		err = multierr.Append(err, errors.New("invalid config: 'top_procedure_collection.top_procedure_count' must be less than or equal to 'max_procedure_sample_count'"))
+	}
+	if procedures.CollectionInterval < 0 {
+		err = multierr.Append(err, errors.New("invalid config: 'top_procedure_collection.collection_interval' must not be negative"))
+	}
+	if procedures.DefinitionMaxLength > maxDefinitionLength {
+		err = multierr.Append(err, fmt.Errorf("invalid config: 'top_procedure_collection.definition_max_length' must be at most %d", maxDefinitionLength))
+	}
+	// Zero counts would leave the event silently reporting nothing, so they are only rejected when the
+	// event that reads them is enabled.
+	if events.DbServerTopProcedure.Enabled && (procedures.MaxProcedureSampleCount < 1 || procedures.TopProcedureCount < 1) {
+		err = multierr.Append(err, errors.New("invalid config: 'top_procedure_collection' counts must be greater than 0 when 'db.server.top_procedure' is enabled"))
+	}
+	if events.DbServerProcedureDefinition.Enabled {
+		if !events.DbServerTopProcedure.Enabled {
+			err = multierr.Append(err, errProcedureDefinitionWithoutTopProcedure)
+		}
+		if procedures.DefinitionMaxLength < 1 {
+			err = multierr.Append(err, errors.New("invalid config: 'top_procedure_collection.definition_max_length' must be greater than 0 when 'db.server.procedure_definition' is enabled"))
+		}
+	}
 	return err
 }
 

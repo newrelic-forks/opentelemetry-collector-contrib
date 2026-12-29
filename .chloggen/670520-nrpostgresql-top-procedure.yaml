@@ -1,0 +1,11 @@
+change_type: enhancement
+
+component: receiver/nrpostgresql
+
+note: Add the `db.server.top_procedure` and `db.server.procedure_definition` log events, which report per-routine performance and the obfuscated routine body for functions and stored procedures.
+
+issues: [670520]
+
+subtext: Both events are disabled by default. PostgreSQL reports routine activity only when `track_functions` is set to `pl` or `all`.
+
+change_logs: [user]

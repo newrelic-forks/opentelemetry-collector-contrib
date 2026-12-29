@@ -90,6 +90,11 @@ type postgreSQLScraper struct {
 	serverEndpoint         serverEndpoint
 	lastExecutionTimestamp time.Time
 	dbVersion              string
+	// procedureStates holds the routine counters db.server.top_procedure last read, keyed by database
+	// and then by routine OID.
+	procedureStates map[string]*lru.Cache[string, statementSnapshot]
+	// warnedTrackFunctions holds the databases already warned about track_functions being none.
+	warnedTrackFunctions map[string]struct{}
 }
 
 type errsMux struct {
@@ -376,7 +381,7 @@ func (p *postgreSQLScraper) isCollectionDue(collectionTime time.Time, interval t
 		return true
 	}
 
-	p.logger.Debug("Skipping the collection of top queries because collection interval has not yet elapsed." +
+	p.logger.Debug("Skipping the collection because collection interval has not yet elapsed. " +
 		"last collection time: " + p.lastExecutionTimestamp.String() + ", current collection time: " + collectionTime.String() +
 		", collection interval: " + interval.String())
 	return false
