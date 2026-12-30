@@ -1,0 +1,14 @@
+display_name: New Relic Profile Value Processor
+type: profilevalue
+
+description: |
+  Gives the profile samples that carry no value one: the number of times the sampled stack occurred.
+
+status:
+  class: processor
+  stability:
+    development: [profiles]
+  distributions: []
+  codeowners:
+    # TODO(NR-640559): replace with the owning GitHub handles before the PR.
+    active: [TODO-codeowner]

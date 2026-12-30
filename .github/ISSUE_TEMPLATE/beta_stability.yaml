@@ -228,6 +228,7 @@ body:
       - processor/metricstransform
       - processor/nrserviceid
       - processor/probabilisticsampler
+      - processor/profilevalue
       - processor/redaction
       - processor/remotetap
       - processor/resource

@@ -227,6 +227,7 @@ components:
     - processor/nrserviceid
     - processor/oracleclouddetector
     - processor/probabilistic_sampler
+    - processor/profilevalue
     - processor/redaction
     - processor/remotetap
     - processor/resource

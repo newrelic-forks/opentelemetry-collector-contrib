@@ -231,6 +231,7 @@ processor/metricstarttimeprocessor/                              @open-telemetry
 processor/metricstransformprocessor/                             @open-telemetry/collector-contrib-approvers @dmitryax @himanshu130700
 processor/nrserviceidprocessor/                                  @open-telemetry/collector-contrib-approvers @TODO-codeowner
 processor/probabilisticsamplerprocessor/                         @open-telemetry/collector-contrib-approvers @jmacd
+processor/profilevalueprocessor/                                 @open-telemetry/collector-contrib-approvers @TODO-codeowner
 processor/redactionprocessor/                                    @open-telemetry/collector-contrib-approvers @dmitryax @mx-psi @TylerHelmuth @iblancasa
 processor/remotetapprocessor/                                    @open-telemetry/collector-contrib-approvers @atoulme @jaronoff97
 processor/resourcedetectionprocessor/                            @open-telemetry/collector-contrib-approvers @Aneurysm9 @dashpole @paulojmdias

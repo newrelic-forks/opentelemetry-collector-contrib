@@ -212,6 +212,7 @@ processor/metricstarttimeprocessor processor/metricstarttime
 processor/metricstransformprocessor processor/metricstransform
 processor/nrserviceidprocessor processor/nrserviceid
 processor/probabilisticsamplerprocessor processor/probabilisticsampler
+processor/profilevalueprocessor processor/profilevalue
 processor/redactionprocessor processor/redaction
 processor/remotetapprocessor processor/remotetap
 processor/resourcedetectionprocessor processor/resourcedetection
