@@ -13,6 +13,47 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type eventDbServerProcedureDefinition struct {
+	data   plog.LogRecordSlice // data buffer for generated log records.
+	config EventConfig         // event config provided by user.
+}
+
+func (e *eventDbServerProcedureDefinition) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, dbStoredProcedureNameAttributeValue string, postgresqlProcedureIDAttributeValue string, postgresqlProcedureTypeAttributeValue string, postgresqlProcedureDefinitionAttributeValue string) {
+	if !e.config.Enabled {
+		return
+	}
+	dp := e.data.AppendEmpty()
+	dp.SetEventName("db.server.procedure_definition")
+	dp.SetTimestamp(timestamp)
+
+	if span := trace.SpanContextFromContext(ctx); span.IsValid() {
+		dp.SetTraceID(pcommon.TraceID(span.TraceID()))
+		dp.SetSpanID(pcommon.SpanID(span.SpanID()))
+	}
+	dp.Attributes().PutStr("db.system.name", dbSystemNameAttributeValue)
+	dp.Attributes().PutStr("db.namespace", dbNamespaceAttributeValue)
+	dp.Attributes().PutStr("db.stored_procedure.name", dbStoredProcedureNameAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.id", postgresqlProcedureIDAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.type", postgresqlProcedureTypeAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.definition", postgresqlProcedureDefinitionAttributeValue)
+
+}
+
+// emit appends recorded event data to a events slice and prepares it for recording another set of log records.
+func (e *eventDbServerProcedureDefinition) emit(lrs plog.LogRecordSlice) {
+	if e.config.Enabled && e.data.Len() > 0 {
+		e.data.MoveAndAppendTo(lrs)
+	}
+}
+
+func newEventDbServerProcedureDefinition(cfg EventConfig) eventDbServerProcedureDefinition {
+	e := eventDbServerProcedureDefinition{config: cfg}
+	if cfg.Enabled {
+		e.data = plog.NewLogRecordSlice()
+	}
+	return e
+}
+
 type eventDbServerQueryPlan struct {
 	data   plog.LogRecordSlice // data buffer for generated log records.
 	config EventConfig         // event config provided by user.
@@ -117,6 +158,51 @@ func newEventDbServerQuerySample(cfg EventConfig) eventDbServerQuerySample {
 	return e
 }
 
+type eventDbServerTopProcedure struct {
+	data   plog.LogRecordSlice // data buffer for generated log records.
+	config EventConfig         // event config provided by user.
+}
+
+func (e *eventDbServerTopProcedure) recordEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue string, dbNamespaceAttributeValue string, dbStoredProcedureNameAttributeValue string, postgresqlProcedureIDAttributeValue string, postgresqlProcedureTypeAttributeValue string, postgresqlProcedureArgumentsAttributeValue string, postgresqlProcedureLanguageAttributeValue string, postgresqlProcedureExecutionCountAttributeValue int64, postgresqlProcedureTotalElapsedTimeAttributeValue float64, postgresqlProcedureSelfTimeAttributeValue float64) {
+	if !e.config.Enabled {
+		return
+	}
+	dp := e.data.AppendEmpty()
+	dp.SetEventName("db.server.top_procedure")
+	dp.SetTimestamp(timestamp)
+
+	if span := trace.SpanContextFromContext(ctx); span.IsValid() {
+		dp.SetTraceID(pcommon.TraceID(span.TraceID()))
+		dp.SetSpanID(pcommon.SpanID(span.SpanID()))
+	}
+	dp.Attributes().PutStr("db.system.name", dbSystemNameAttributeValue)
+	dp.Attributes().PutStr("db.namespace", dbNamespaceAttributeValue)
+	dp.Attributes().PutStr("db.stored_procedure.name", dbStoredProcedureNameAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.id", postgresqlProcedureIDAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.type", postgresqlProcedureTypeAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.arguments", postgresqlProcedureArgumentsAttributeValue)
+	dp.Attributes().PutStr("postgresql.procedure.language", postgresqlProcedureLanguageAttributeValue)
+	dp.Attributes().PutInt("postgresql.procedure.execution_count", postgresqlProcedureExecutionCountAttributeValue)
+	dp.Attributes().PutDouble("postgresql.procedure.total_elapsed_time", postgresqlProcedureTotalElapsedTimeAttributeValue)
+	dp.Attributes().PutDouble("postgresql.procedure.self_time", postgresqlProcedureSelfTimeAttributeValue)
+
+}
+
+// emit appends recorded event data to a events slice and prepares it for recording another set of log records.
+func (e *eventDbServerTopProcedure) emit(lrs plog.LogRecordSlice) {
+	if e.config.Enabled && e.data.Len() > 0 {
+		e.data.MoveAndAppendTo(lrs)
+	}
+}
+
+func newEventDbServerTopProcedure(cfg EventConfig) eventDbServerTopProcedure {
+	e := eventDbServerTopProcedure{config: cfg}
+	if cfg.Enabled {
+		e.data = plog.NewLogRecordSlice()
+	}
+	return e
+}
+
 type eventDbServerTopQuery struct {
 	data   plog.LogRecordSlice // data buffer for generated log records.
 	config EventConfig         // event config provided by user.
@@ -175,15 +261,17 @@ func newEventDbServerTopQuery(cfg EventConfig) eventDbServerTopQuery {
 // LogsBuilder provides an interface for scrapers to report logs while taking care of all the transformations
 // required to produce log representation defined in metadata and user config.
 type LogsBuilder struct {
-	config                         LogsBuilderConfig // config of the logs builder.
-	logsBuffer                     plog.Logs
-	logRecordsBuffer               plog.LogRecordSlice
-	buildInfo                      component.BuildInfo // contains version information.
-	resourceAttributeIncludeFilter map[string]filter.Filter
-	resourceAttributeExcludeFilter map[string]filter.Filter
-	eventDbServerQueryPlan         eventDbServerQueryPlan
-	eventDbServerQuerySample       eventDbServerQuerySample
-	eventDbServerTopQuery          eventDbServerTopQuery
+	config                           LogsBuilderConfig // config of the logs builder.
+	logsBuffer                       plog.Logs
+	logRecordsBuffer                 plog.LogRecordSlice
+	buildInfo                        component.BuildInfo // contains version information.
+	resourceAttributeIncludeFilter   map[string]filter.Filter
+	resourceAttributeExcludeFilter   map[string]filter.Filter
+	eventDbServerProcedureDefinition eventDbServerProcedureDefinition
+	eventDbServerQueryPlan           eventDbServerQueryPlan
+	eventDbServerQuerySample         eventDbServerQuerySample
+	eventDbServerTopProcedure        eventDbServerTopProcedure
+	eventDbServerTopQuery            eventDbServerTopQuery
 }
 
 // LogBuilderOption applies changes to default logs builder.
@@ -193,15 +281,17 @@ type LogBuilderOption interface {
 
 func NewLogsBuilder(lbc LogsBuilderConfig, settings receiver.Settings) *LogsBuilder {
 	lb := &LogsBuilder{
-		config:                         lbc,
-		logsBuffer:                     plog.NewLogs(),
-		logRecordsBuffer:               plog.NewLogRecordSlice(),
-		buildInfo:                      settings.BuildInfo,
-		eventDbServerQueryPlan:         newEventDbServerQueryPlan(lbc.Events.DbServerQueryPlan),
-		eventDbServerQuerySample:       newEventDbServerQuerySample(lbc.Events.DbServerQuerySample),
-		eventDbServerTopQuery:          newEventDbServerTopQuery(lbc.Events.DbServerTopQuery),
-		resourceAttributeIncludeFilter: make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter: make(map[string]filter.Filter),
+		config:                           lbc,
+		logsBuffer:                       plog.NewLogs(),
+		logRecordsBuffer:                 plog.NewLogRecordSlice(),
+		buildInfo:                        settings.BuildInfo,
+		eventDbServerProcedureDefinition: newEventDbServerProcedureDefinition(lbc.Events.DbServerProcedureDefinition),
+		eventDbServerQueryPlan:           newEventDbServerQueryPlan(lbc.Events.DbServerQueryPlan),
+		eventDbServerQuerySample:         newEventDbServerQuerySample(lbc.Events.DbServerQuerySample),
+		eventDbServerTopProcedure:        newEventDbServerTopProcedure(lbc.Events.DbServerTopProcedure),
+		eventDbServerTopQuery:            newEventDbServerTopQuery(lbc.Events.DbServerTopQuery),
+		resourceAttributeIncludeFilter:   make(map[string]filter.Filter),
+		resourceAttributeExcludeFilter:   make(map[string]filter.Filter),
 	}
 	if lbc.ResourceAttributes.DbSystemVersion.EventsInclude != nil {
 		lb.resourceAttributeIncludeFilter["db.system.version"] = filter.CreateFilter(lbc.ResourceAttributes.DbSystemVersion.EventsInclude)
@@ -306,8 +396,10 @@ func (lb *LogsBuilder) EmitForResource(options ...ResourceLogsOption) {
 	ils := rl.ScopeLogs().AppendEmpty()
 	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(lb.buildInfo.Version)
+	lb.eventDbServerProcedureDefinition.emit(ils.LogRecords())
 	lb.eventDbServerQueryPlan.emit(ils.LogRecords())
 	lb.eventDbServerQuerySample.emit(ils.LogRecords())
+	lb.eventDbServerTopProcedure.emit(ils.LogRecords())
 	lb.eventDbServerTopQuery.emit(ils.LogRecords())
 
 	for _, op := range options {
@@ -345,6 +437,11 @@ func (lb *LogsBuilder) Emit(options ...ResourceLogsOption) plog.Logs {
 	return logs
 }
 
+// RecordDbServerProcedureDefinitionEvent adds a log record of db.server.procedure_definition event.
+func (lb *LogsBuilder) RecordDbServerProcedureDefinitionEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, dbNamespaceAttributeValue string, dbStoredProcedureNameAttributeValue string, postgresqlProcedureIDAttributeValue string, postgresqlProcedureTypeAttributeValue AttributePostgresqlProcedureType, postgresqlProcedureDefinitionAttributeValue string) {
+	lb.eventDbServerProcedureDefinition.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), dbNamespaceAttributeValue, dbStoredProcedureNameAttributeValue, postgresqlProcedureIDAttributeValue, postgresqlProcedureTypeAttributeValue.String(), postgresqlProcedureDefinitionAttributeValue)
+}
+
 // RecordDbServerQueryPlanEvent adds a log record of db.server.query_plan event.
 func (lb *LogsBuilder) RecordDbServerQueryPlanEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, postgresqlQueryidAttributeValue string, dbNamespaceAttributeValue string, postgresqlUseridAttributeValue string, postgresqlRolnameAttributeValue string, postgresqlQueryPlanAttributeValue string) {
 	lb.eventDbServerQueryPlan.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), postgresqlQueryidAttributeValue, dbNamespaceAttributeValue, postgresqlUseridAttributeValue, postgresqlRolnameAttributeValue, postgresqlQueryPlanAttributeValue)
@@ -353,6 +450,11 @@ func (lb *LogsBuilder) RecordDbServerQueryPlanEvent(ctx context.Context, timesta
 // RecordDbServerQuerySampleEvent adds a log record of db.server.query_sample event.
 func (lb *LogsBuilder) RecordDbServerQuerySampleEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, dbNamespaceAttributeValue string, dbQueryTextAttributeValue string, dbQueryCommentTagsAttributeValue string, dbQueryCommentTagsNrServiceGUIDAttributeValue string, userNameAttributeValue string, postgresqlStateAttributeValue string, postgresqlPidAttributeValue int64, postgresqlBackendConnectionStartAttributeValue string, postgresqlSessionDurationAttributeValue int64, postgresqlApplicationNameAttributeValue string, postgresqlBackendTypeAttributeValue string, networkPeerAddressAttributeValue string, networkPeerPortAttributeValue int64, postgresqlClientHostnameAttributeValue string, postgresqlQueryStartAttributeValue string, postgresqlWaitEventAttributeValue string, postgresqlWaitEventTypeAttributeValue string, postgresqlQueryIDAttributeValue string, postgresqlTotalExecTimeAttributeValue float64, postgresqlBlockingPidsAttributeValue string, postgresqlBlockingStartTimeAttributeValue string, postgresqlBlockingWaitDurationAttributeValue int64, postgresqlBlockingLockModeAttributeValue string, postgresqlBlockingLockTypeAttributeValue string, postgresqlBlockingLockRelationAttributeValue string, postgresqlBlockingTransactionStartTimeAttributeValue string, dbQueryTextNormalizedHashAttributeValue string) {
 	lb.eventDbServerQuerySample.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), dbNamespaceAttributeValue, dbQueryTextAttributeValue, dbQueryCommentTagsAttributeValue, dbQueryCommentTagsNrServiceGUIDAttributeValue, userNameAttributeValue, postgresqlStateAttributeValue, postgresqlPidAttributeValue, postgresqlBackendConnectionStartAttributeValue, postgresqlSessionDurationAttributeValue, postgresqlApplicationNameAttributeValue, postgresqlBackendTypeAttributeValue, networkPeerAddressAttributeValue, networkPeerPortAttributeValue, postgresqlClientHostnameAttributeValue, postgresqlQueryStartAttributeValue, postgresqlWaitEventAttributeValue, postgresqlWaitEventTypeAttributeValue, postgresqlQueryIDAttributeValue, postgresqlTotalExecTimeAttributeValue, postgresqlBlockingPidsAttributeValue, postgresqlBlockingStartTimeAttributeValue, postgresqlBlockingWaitDurationAttributeValue, postgresqlBlockingLockModeAttributeValue, postgresqlBlockingLockTypeAttributeValue, postgresqlBlockingLockRelationAttributeValue, postgresqlBlockingTransactionStartTimeAttributeValue, dbQueryTextNormalizedHashAttributeValue)
+}
+
+// RecordDbServerTopProcedureEvent adds a log record of db.server.top_procedure event.
+func (lb *LogsBuilder) RecordDbServerTopProcedureEvent(ctx context.Context, timestamp pcommon.Timestamp, dbSystemNameAttributeValue AttributeDbSystemName, dbNamespaceAttributeValue string, dbStoredProcedureNameAttributeValue string, postgresqlProcedureIDAttributeValue string, postgresqlProcedureTypeAttributeValue AttributePostgresqlProcedureType, postgresqlProcedureArgumentsAttributeValue string, postgresqlProcedureLanguageAttributeValue string, postgresqlProcedureExecutionCountAttributeValue int64, postgresqlProcedureTotalElapsedTimeAttributeValue float64, postgresqlProcedureSelfTimeAttributeValue float64) {
+	lb.eventDbServerTopProcedure.recordEvent(ctx, timestamp, dbSystemNameAttributeValue.String(), dbNamespaceAttributeValue, dbStoredProcedureNameAttributeValue, postgresqlProcedureIDAttributeValue, postgresqlProcedureTypeAttributeValue.String(), postgresqlProcedureArgumentsAttributeValue, postgresqlProcedureLanguageAttributeValue, postgresqlProcedureExecutionCountAttributeValue, postgresqlProcedureTotalElapsedTimeAttributeValue, postgresqlProcedureSelfTimeAttributeValue)
 }
 
 // RecordDbServerTopQueryEvent adds a log record of db.server.top_query event.

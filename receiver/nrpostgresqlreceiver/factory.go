@@ -80,6 +80,12 @@ func createDefaultConfig() component.Config {
 			ExplainFunctionName:     "otel.explain_statement",
 			ExplainFunctionCacheTTL: 5 * time.Minute,
 		},
+		TopProcedureCollection: TopProcedureCollection{
+			MaxProcedureSampleCount: 1000,
+			TopProcedureCount:       100,
+			CollectionInterval:      time.Minute,
+			DefinitionMaxLength:     1000,
+		},
 	}
 }
 
@@ -151,6 +157,25 @@ func createLogsReceiver(
 		s, err := scraper.NewLogs(func(ctx context.Context) (plog.Logs, error) {
 			return ns.scrapeTopQuery(ctx, cfg.TopQueryCollection.MaxRowsPerQuery, cfg.TopQueryCollection.TopNQuery, cfg.TopQueryCollection.MaxExplainEachInterval, cfg.TopQueryCollection.CollectionInterval)
 		}, scraper.WithStart(ns.start), scraper.WithShutdown(ns.shutdown))
+		if err != nil {
+			return nil, err
+		}
+		opt := scraperhelper.AddFactoryWithConfig(
+			scraper.NewFactory(metadata.Type, nil,
+				scraper.WithLogs(func(context.Context, scraper.Settings, component.Config) (scraper.Logs, error) {
+					return s, nil
+				}, component.StabilityLevelAlpha)), nil,
+		)
+		opts = append(opts, opt)
+	}
+
+	if cfg.LogsBuilderConfig.Events.DbServerTopProcedure.Enabled {
+		// The caches are unused placeholders. A zero TTL keeps them from starting a cleanup goroutine.
+		ns, err := newPostgreSQLScraper(params, cfg, clientFactory, newCache(1), newTTLCache[string](1, 0), newTTLCache[explainSetupState](1, 0))
+		if err != nil {
+			return nil, err
+		}
+		s, err := scraper.NewLogs(ns.scrapeTopProcedures, scraper.WithStart(ns.start), scraper.WithShutdown(ns.shutdown))
 		if err != nil {
 			return nil, err
 		}
