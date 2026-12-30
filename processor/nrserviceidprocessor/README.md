@@ -27,15 +27,19 @@ processor requires: `Start` fails, naming the ID, when the extension is absent o
 processors:
   nrserviceid:
     extension: nrserviceid
+    drop_unidentified_profiles: true
 ```
 
 `extension` is required: the ID of the `nrserviceid` extension, which must also be listed under
 `service::extensions`.
 
+`drop_unidentified_profiles` is optional and defaults to `false`. See
+[Dropping unidentified profiles](#dropping-unidentified-profiles).
+
 ## Rules
 
-The first rule whose key the resource carries owns it. A miss leaves the resource as received, and no
-later rule is tried.
+The first rule whose key the resource carries owns it. A miss leaves the resource as received, unless
+`drop_unidentified_profiles` drops it, and no later rule is tried.
 
 | Rule | The resource carries | Lookup |
 |---|---|---|
@@ -83,6 +87,13 @@ follow that snapshot.
 
 `otelcol_processor_incoming_items` minus `otelcol_processor_outgoing_items` for this processor counts
 the spans, data points and log records it dropped.
+
+## Dropping unidentified profiles
+
+The eBPF profiler profiles every process on the host, including processes the eBPF agent has not
+identified. With `drop_unidentified_profiles: true`, a profile resource from the eBPF profiler whose
+profiler-rule lookup misses is dropped whole, so only the profiles of processes the agent identified
+are passed on. A process's profiles sent before the agent identifies it are dropped.
 
 ## What it never does
 

@@ -26,8 +26,9 @@ const (
 )
 
 type nrServiceID struct {
-	extension component.ID
-	resolver  nrserviceid.Resolver
+	extension                component.ID
+	resolver                 nrserviceid.Resolver
+	dropUnidentifiedProfiles bool
 }
 
 // start resolves the extension here because a factory receives no host.
@@ -114,19 +115,23 @@ func (p *nrServiceID) attachedOBI(attrs pcommon.Map) bool {
 // The eBPF profiler's process.pid is a host PID even beside container.id, so its profiles take only
 // the profiler rule: rule 3 would read that PID as container-local.
 func (p *nrServiceID) processProfiles(_ context.Context, pd pprofile.Profiles) (pprofile.Profiles, error) {
-	for _, rp := range pd.ResourceProfiles().All() {
+	pd.ResourceProfiles().RemoveIf(func(rp pprofile.ResourceProfiles) bool {
 		attrs := rp.Resource().Attributes()
 		var name string
 		var hit bool
-		if fromProfiler(rp) {
+		profiler := fromProfiler(rp)
+		if profiler {
 			name, hit = p.byProfiler(rp)
 		} else {
 			name, hit, _, _ = p.processResource(attrs)
 		}
 		if hit {
 			nameProfile(attrs, name)
+			return false
 		}
-	}
+		// The profiler profiles every process; only those the eBPF agent identified are kept.
+		return profiler && p.dropUnidentifiedProfiles
+	})
 	return pd, nil
 }
 

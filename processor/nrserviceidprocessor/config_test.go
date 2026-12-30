@@ -14,10 +14,11 @@ import (
 
 func TestConfig(t *testing.T) {
 	tests := []struct {
-		name    string
-		conf    map[string]any
-		wantID  component.ID
-		wantErr string
+		name     string
+		conf     map[string]any
+		wantID   component.ID
+		wantDrop bool
+		wantErr  string
 	}{
 		{
 			name:   "extension without a name",
@@ -28,6 +29,12 @@ func TestConfig(t *testing.T) {
 			name:   "extension with a name",
 			conf:   map[string]any{"extension": "nrserviceid/primary"},
 			wantID: component.MustNewIDWithName("nrserviceid", "primary"),
+		},
+		{
+			name:     "drop_unidentified_profiles set",
+			conf:     map[string]any{"extension": "nrserviceid", "drop_unidentified_profiles": true},
+			wantID:   component.MustNewID("nrserviceid"),
+			wantDrop: true,
 		},
 		{
 			name:    "extension unset",
@@ -47,6 +54,7 @@ func TestConfig(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, cfg.Extension)
+			assert.Equal(t, tt.wantDrop, cfg.DropUnidentifiedProfiles)
 		})
 	}
 }

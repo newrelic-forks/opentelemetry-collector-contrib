@@ -14,6 +14,10 @@ type Config struct {
 	// Extension is the ID of the nrserviceid extension the processor resolves names through.
 	Extension component.ID `mapstructure:"extension"`
 
+	// DropUnidentifiedProfiles drops the eBPF profiler's profiles whose process the eBPF agent has
+	// not identified (no named entity for it), instead of passing them on as received.
+	DropUnidentifiedProfiles bool `mapstructure:"drop_unidentified_profiles"`
+
 	// prevent unkeyed literal initialization
 	_ struct{}
 }

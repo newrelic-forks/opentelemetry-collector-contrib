@@ -53,7 +53,7 @@ func createLogs(ctx context.Context, set processor.Settings, cfg component.Confi
 }
 
 func createProfiles(ctx context.Context, set processor.Settings, cfg component.Config, next xconsumer.Profiles) (xprocessor.Profiles, error) {
-	p := &nrServiceID{extension: cfg.(*Config).Extension}
+	p := &nrServiceID{extension: cfg.(*Config).Extension, dropUnidentifiedProfiles: cfg.(*Config).DropUnidentifiedProfiles}
 	return xprocessorhelper.NewProfiles(ctx, set, cfg, next, p.processProfiles,
 		xprocessorhelper.WithStart(p.start))
 }
